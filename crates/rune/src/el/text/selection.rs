@@ -313,6 +313,23 @@ impl El {
         if let Some(t) = &mut self.text { t.cold.selection_style = Some(style); }
         self
     }
+    /// The corner radius of a text field's or [`El::selectable`] text's selection highlight, in
+    /// points before scaling, clamped to `0.0..=2.0`: `0.0` is square (AppKit, Chromium), `2.0`
+    /// is Rune's own rounding. Without it the highlight keeps `2.0`.
+    pub fn selection_radius(mut self, radius: f32) -> Self {
+        let radius = radius.clamp(0.0, 2.0);
+        if let Some(i) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
+            i.selection_radius = Some(radius);
+        }
+        if let Some(t) = &mut self.text {
+            t.cold.selection_radius = Some(radius);
+        }
+        self
+    }
     /// The selection highlight of [`El::selectable`] text or a text field, drawn alike for both.
     pub fn selection_color(mut self, color: Color) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {

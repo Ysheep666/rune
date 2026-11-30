@@ -1,1 +1,1 @@
-- Selectable text and text fields draw their selection highlight as square boxes, with no 2 pt rounded corners, as AppKit and Chromium do.
+- `El::selection_radius`: selectable text and text fields take the selection highlight's corner radius in points before scaling, clamped to `0.0..=2.0` — 0 is square, as AppKit and Chromium draw it, and 2 is Rune's own rounding, which an unset radius keeps.

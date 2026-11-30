@@ -165,6 +165,8 @@ pub(crate) struct TextCold {
     pub(crate) selection: Color,
     /// See [`El::selection_style`](crate::El::selection_style): it takes over `selection`.
     pub(crate) selection_style: Option<crate::SelectionStyle>,
+    /// See [`El::selection_radius`](crate::El::selection_radius): the highlight's corner radius.
+    pub(crate) selection_radius: Option<f32>,
     /// See [`El::uncopied`](crate::El::uncopied): byte ranges of `content`, sorted.
     pub(crate) uncopied: Vec<(u32, u32)>,
     /// See [`El::copy_breaks`](crate::El::copy_breaks): newlines before and after it.
@@ -224,6 +226,7 @@ impl Empty for TextCold {
         caret: None,
         selection: crate::el::DEFAULT_SELECTION,
         selection_style: None,
+        selection_radius: None,
         uncopied: Vec::new(),
         copy_breaks: [1, 1],
         copy_prefix: None,

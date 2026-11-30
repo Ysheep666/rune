@@ -514,11 +514,13 @@ impl RuntimeCore {
                     let (a, b) = e.range();
                     let (highlight, ink) = inp.selection_style.map_or((inp.selection, None), |st| st.pick(self.host.window_focused != Some(false)));
                     let hl_premul = premul(highlight, o, srgb);
+                    // Rune's own 2pt corners unless the app asked for another radius.
+                    let selection_radius = inp.selection_radius.unwrap_or(2.0) * s * tk;
                     if a != b && e.preedit().is_none() {
                         let (da, db) = e.display_selection_range(a, b);
                         // An inactive window paints a field's selection in its inactive pair, as a browser does.
                         selectable::push_field_selection(&mut self.instances, flow, da.max(shown_a), db.min(shown_b),
-                            origin, tk, hl_premul, clip, fade);
+                            origin, tk, hl_premul, selection_radius, clip, fade);
                         selected_ink = ink.map(|c| (da, db, premul(c, o, srgb)));
                     }
                     // A range selection hides the caret, as a browser's field and a native one do.
@@ -530,7 +532,7 @@ impl RuntimeCore {
                             if sa != sf {
                                 let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
                                 selectable::push_field_selection(&mut self.instances, flow, da.max(shown_a), db.min(shown_b),
-                                    origin, tk, hl_premul, clip, fade);
+                                    origin, tk, hl_premul, selection_radius, clip, fade);
                             } else if input_caret.is_some() {
                                 let bb = flow.caret(e.display_index(sf).min(spec.content.len()), aff, 1.5 * s);
                                 let (cx, cy) = (origin[0] + bb.x0 as f32 * tk, origin[1] + bb.y0 as f32 * tk);
@@ -841,7 +843,8 @@ impl RuntimeCore {
                     let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
                     // `::selection` with a colour recolours the selected glyphs, as a field's does.
                     let (highlight, ink) = spec.cold.selection_style.map_or((spec.cold.selection, None), |st| st.pick(self.host.window_focused != Some(false)));
-                    selectable::push_selection(&mut self.instances, flow, a, b, base_origin, tk, premul(highlight, o, srgb), s, clip, fade, if text_fades { text_start } else { 0 });
+                    let selection_radius = spec.cold.selection_radius.unwrap_or(2.0) * s * tk;
+                    selectable::push_selection(&mut self.instances, flow, a, b, base_origin, tk, premul(highlight, o, srgb), selection_radius, s, clip, fade, if text_fades { text_start } else { 0 });
                     if let Some(c) = ink {
                         selected_ink = Some((a, b, premul(c, o, srgb)));
                     }

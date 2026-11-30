@@ -42,7 +42,7 @@ fn rects(rt: &Runtime<S>) -> Vec<(Option<String>, [f32; 4])> {
 }
 
 /// Instances filled with `c` (the selection boxes): their rect heights and corner radii.
-fn boxes(rt: &Runtime<S>, c: Color) -> Vec<(f32, f32)> {
+fn boxes<S>(rt: &Runtime<S>, c: Color) -> Vec<(f32, f32)> {
     let want = c.premul(1.0);
     rt.instances.iter().filter(|i| i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)).map(|i| (i.rect[3], i.radii[0])).collect()
 }
@@ -215,7 +215,7 @@ fn the_highlight_matches_a_text_fields() {
     tick(&mut rt);
     let field = boxes(&rt, highlight());
     assert_eq!(field.len(), 1, "the field's selection box");
-    assert!(field.iter().all(|&(_, radius)| radius == 0.0), "square corners: {field:?}");
+    assert!(field.iter().all(|&(_, radius)| radius > 0.0), "Rune's own rounding by default: {field:?}");
 
     // A field keeps its selection painted after focus leaves; clear it so the word's box is
     // measured alone.
@@ -230,6 +230,64 @@ fn the_highlight_matches_a_text_fields() {
     let selectable = boxes(&rt, highlight());
     assert_eq!(rt.selected_text(), Some(w("opencode")));
     assert_eq!(selectable, field, "same fill, height and corners");
+}
+
+/// `El::selection_radius`: points before scaling, clamped to Rune's own 2pt at the top and
+/// square at 0; unset keeps Rune's rounding.
+#[test]
+fn selection_radius_is_configurable_and_clamps() {
+    struct R {
+        field: TextEdit,
+        radius: Option<f32>,
+    }
+    fn fill() -> Color {
+        rune::color::hex("#3080ff").unwrap().alpha(0.3)
+    }
+    fn view(s: &R, _: &mut Cx<R>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let field = text_input(&s.field, style)
+            .key("field")
+            .w(200.0)
+            .label("field")
+            .selection_color(fill())
+            .on_edit(|s: &mut R| &mut s.field);
+        match s.radius {
+            Some(radius) => field.selection_radius(radius),
+            None => field,
+        }
+    }
+    fn boxes_at(radius: Option<f32>) -> Vec<(f32, f32)> {
+        let mut rt = Runtime::new(
+            R {
+                field: TextEdit::new("aa"),
+                radius,
+            },
+            view,
+            (400.0, 200.0),
+            Env::new(true, 2.0),
+        );
+        rt.set_srgb_blend(false);
+        rt.frame(0.0);
+        rt.state.field.focused = true;
+        rt.state.field.set_selection(0, 2);
+        rt.invalidate();
+        tick(&mut rt);
+        boxes(&rt, fill())
+    }
+    let unset = boxes_at(None);
+    let square = boxes_at(Some(0.0));
+    let capped = boxes_at(Some(99.0));
+    assert_eq!(unset.len(), 1, "the unset field's box");
+    assert!(
+        unset.iter().all(|&(_, radius)| radius > 0.0),
+        "unset keeps Rune's rounding: {unset:?}"
+    );
+    assert_eq!(square.len(), 1, "the square field's box");
+    assert!(
+        square.iter().all(|&(_, radius)| radius == 0.0),
+        "0 is square: {square:?}"
+    );
+    assert_eq!(capped, unset, "99pt clamps to Rune's own 2pt");
 }
 
 /// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).

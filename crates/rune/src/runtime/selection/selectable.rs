@@ -22,9 +22,10 @@ use std::ops::Range;
 /// a mark's square background, which may carry the same fill and clip.
 const SELECTION_BOX: f32 = 1.0;
 
-/// A selection box: square, as AppKit and Chromium draw a text selection's highlight.
-fn selection_box(rect: [f32; 4], fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Instance {
-    let mut i = rect_inst(rect, fill, 0.0, clip, fade);
+/// A selection box with `radius` device-px corners: 0 is square, as AppKit and Chromium draw a
+/// text selection's highlight, and 2pt scaled is Rune's own default (`El::selection_radius`).
+fn selection_box(rect: [f32; 4], fill: [f32; 4], radius: f32, clip: [f32; 4], fade: [f32; 4]) -> Instance {
+    let mut i = rect_inst(rect, fill, radius, clip, fade);
     i.uv[2] = SELECTION_BOX;
     i
 }
@@ -144,11 +145,11 @@ pub(crate) fn extend(origin: (usize, usize), at: (usize, usize)) -> (usize, usiz
 /// their highlights match.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_selection(out: &mut Vec<Instance>, flow: TextFlow<'_>, a: usize, b: usize, origin: [f32; 2], k: f32,
-    fill: [f32; 4], s: f32, clip: [f32; 4], fade: [f32; 4], join_from: usize) {
+    fill: [f32; 4], radius: f32, s: f32, clip: [f32; 4], fade: [f32; 4], join_from: usize) {
     for (bb, _) in flow.range_boxes(a, b, true) {
         let rect = super::text_marks::pixel_rect(origin, bb, k);
         if !super::visibility::rect_in_clip(rect, clip) { continue; }
-        extend_run(out, rect, fill, clip, fade, 40.0 * s * k, join_from);
+        extend_run(out, rect, fill, radius, clip, fade, 40.0 * s * k, join_from);
     }
 }
 
@@ -156,11 +157,11 @@ pub(in crate::runtime) fn push_selection(out: &mut Vec<Instance>, flow: TextFlow
 /// is the field, not a chip the highlight should stretch to.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_field_selection(out: &mut Vec<Instance>, layout: TextFlow<'_>, a: usize, b: usize, origin: [f32; 2], k: f32,
-    fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) {
+    fill: [f32; 4], radius: f32, clip: [f32; 4], fade: [f32; 4]) {
     for (bb, _) in layout.range_boxes(a, b, true) {
         let rect = super::text_marks::pixel_rect(origin, bb, k);
         if !super::visibility::rect_in_clip(rect, clip) { continue; }
-        out.push(selection_box(rect, fill, clip, fade));
+        out.push(selection_box(rect, fill, radius, clip, fade));
     }
 }
 
@@ -170,12 +171,12 @@ pub(in crate::runtime) fn push_field_selection(out: &mut Vec<Instance>, layout: 
 /// something filled was drawn in between (a chip's background), a rect of its own is drawn on
 /// top, reaching back to where the last one ended.
 #[allow(clippy::too_many_arguments)]
-fn extend_run(out: &mut Vec<Instance>, mut rect: [f32; 4], fill: [f32; 4], clip: [f32; 4], fade: [f32; 4], reach: f32, join_from: usize) {
+fn extend_run(out: &mut Vec<Instance>, mut rect: [f32; 4], fill: [f32; 4], radius: f32, clip: [f32; 4], fade: [f32; 4], reach: f32, join_from: usize) {
     let from = out.len().saturating_sub(256).max(join_from);
     let found = out[from..].iter().rposition(|i| {
         let gap = rect[0] - (i.rect[0] + i.rect[2]);
         let overlap = (i.rect[1] + i.rect[3]).min(rect[1] + rect[3]) - i.rect[1].max(rect[1]);
-        i.fill == fill && i.clip == clip && i.uv[2] == SELECTION_BOX && i.params[1] == crate::render::KIND_RECT
+        i.fill == fill && i.clip == clip && i.radii == [radius; 4] && i.uv[2] == SELECTION_BOX && i.params[1] == crate::render::KIND_RECT
             && (-1.0..=reach).contains(&gap) && overlap > 0.6 * i.rect[3].min(rect[3])
     }).map(|k| from + k);
     let Some(at) = found else {
@@ -189,7 +190,7 @@ fn extend_run(out: &mut Vec<Instance>, mut rect: [f32; 4], fill: [f32; 4], clip:
             let (top, bottom) = (c[1].min(rect[1]), (c[1] + c[3]).max(rect[1] + rect[3]));
             rect = [c[0], top, rect[0] + rect[2] - c[0], bottom - top];
         }
-        return out.push(selection_box(rect, fill, clip, fade));
+        return out.push(selection_box(rect, fill, radius, clip, fade));
     };
     let covered = out[at + 1..].iter().any(|i| i.params[1] == crate::render::KIND_RECT && i.fill != fill && i.fill[3] > 0.0);
     let prev = &mut out[at];
@@ -197,7 +198,7 @@ fn extend_run(out: &mut Vec<Instance>, mut rect: [f32; 4], fill: [f32; 4], clip:
     if covered {
         let left = (prev.rect[0] + prev.rect[2]).min(rect[0]);
         rect = [left, top, rect[0] + rect[2] - left, bottom - top];
-        return out.push(selection_box(rect, fill, clip, fade));
+        return out.push(selection_box(rect, fill, radius, clip, fade));
     }
     prev.rect[2] = prev.rect[0].max(rect[0] + rect[2]) - prev.rect[0];
     prev.rect[1] = top;

@@ -207,6 +207,8 @@ pub struct InputSpec {
     pub(crate) read_only: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
+    /// [`El::selection_radius`]: the selection highlight's corner radius in points, `0.0..=2.0`.
+    pub(crate) selection_radius: Option<f32>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
     pub(crate) input_mode: InputMode,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
@@ -287,6 +289,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         reveal_caret_on_focus: false,
         read_only: false,
         selection_style: None,
+        selection_radius: None,
         input_mode: InputMode::Text,
         autofill: None,
     }));
