@@ -16,9 +16,12 @@ use parking_lot::Mutex;
 use wgpu::custom::*;
 use wgpu::naga;
 
+use crate::lazy_init::Event;
 use super::derive::{self, Use};
 use super::encode::Rec;
-use super::layout::{COMPUTE, GroupRaw, LayoutRaw, PipelineLayout};
+use super::layout::{COMPUTE, LayoutRaw, PipelineLayout};
+use super::pass::{BoundGroup, SmallU32};
+use super::resource::MetalBuffer;
 use super::shader::{Stage, compile};
 use super::store::SWAPS;
 use super::submit::Keep;
@@ -84,10 +87,11 @@ pub(crate) struct MetalComputePass {
     raw: Obj<dyn MTLComputeCommandEncoder>,
     keep: Keep,
     pipeline: Option<Arc<ComputeRaw>>,
-    groups: [Option<(Arc<GroupRaw>, Vec<u32>)>; GROUPS],
+    groups: [BoundGroup; GROUPS],
     /// Groups to apply at the next dispatch, a bit each.
     dirty: u32,
     sizes_dirty: bool,
+    sizes_scratch: SmallU32,
     immediates: Vec<u8>,
     immediates_dirty: bool,
     /// `SWAPS` when buffers were last bound: a swap since may have moved a bound buffer.
@@ -121,12 +125,21 @@ impl MetalComputePass {
             raw.setLabel(Some(&NSString::from_str(label)));
         }
         MetalComputePass {
-            rec, raw, keep, pipeline: None, groups: Default::default(), dirty: 0, sizes_dirty: false,
-            immediates: Vec::new(), immediates_dirty: false, swaps: SWAPS.load(Ordering::Relaxed),
+            rec,
+            raw,
+            keep,
+            pipeline: None,
+            groups: Default::default(),
+            dirty: 0,
+            sizes_dirty: false,
+            sizes_scratch: SmallU32::default(),
+            immediates: Vec::new(),
+            immediates_dirty: false,
+            swaps: SWAPS.load(Ordering::Relaxed),
         }
     }
 
-    fn bound(&self) -> u32 { self.groups.iter().enumerate().filter(|(_, g)| g.is_some()).fold(0, |m, (i, _)| m | 1 << i) }
+    fn bound(&self) -> u32 { self.groups.iter().enumerate().filter(|(_, g)| g.group.is_some()).fold(0, |m, (i, _)| m | 1 << i) }
 
     /// Applies what changed since the last dispatch against the bound pipeline.
     fn flush(&mut self) {
@@ -140,7 +153,8 @@ impl MetalComputePass {
         while self.dirty != 0 {
             let index = self.dirty.trailing_zeros() as usize;
             self.dirty &= self.dirty - 1;
-            let (Some((group, offsets)), Some(bases)) = (&self.groups[index], layout.bases.get(index)) else { continue };
+            let (Some(group), Some(bases)) = (&self.groups[index].group, layout.bases.get(index)) else { continue };
+            let offsets = self.groups[index].offsets.as_slice();
             let base = bases[COMPUTE];
             let binds = &group.stages[COMPUTE];
             // SAFETY: slots come from the pipeline layout the shader was compiled against, and the
@@ -158,11 +172,17 @@ impl MetalComputePass {
             self.sizes_dirty = true;
         }
         if std::mem::take(&mut self.sizes_dirty) && let Some(slot) = layout.stages[COMPUTE].sizes_buffer && !pipeline.sized.is_empty() {
-            let sizes: Vec<u32> = pipeline.sized.iter().map(|b| {
-                let group = self.groups.get(b.group as usize).and_then(Option::as_ref);
-                group.and_then(|(g, _)| g.sizes.iter().find(|(at, _)| *at == b.binding)).map_or(0, |&(_, size)| size)
-            }).collect();
-            bytes(&self.raw, &sizes, slot);
+            self.sizes_scratch.clear();
+            for b in &pipeline.sized {
+                let size = self
+                    .groups
+                    .get(b.group as usize)
+                    .and_then(|slot| slot.group.as_ref())
+                    .and_then(|g| g.sizes.iter().find(|(at, _)| *at == b.binding))
+                    .map_or(0, |&(_, size)| size);
+                self.sizes_scratch.push(size);
+            }
+            bytes(&self.raw, self.sizes_scratch.as_slice(), slot);
         }
         if std::mem::take(&mut self.immediates_dirty) && !self.immediates.is_empty()
             && let Some(slot) = layout.stages[COMPUTE].immediates_buffer {
@@ -210,12 +230,30 @@ impl ComputePassInterface for MetalComputePass {
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
         let index = index as usize;
         if index >= GROUPS { super::unsupported!("bind group {index}") }
-        let Some(group) = group else { self.groups[index] = None; return };
+        let Some(group) = group else {
+            self.groups[index].group = None;
+            self.groups[index].offsets.clear();
+            return;
+        };
         let group = &group.as_custom::<super::layout::BindGroup>().expect("a Metal bind group").raw;
-        if let Some((bound, bound_offsets)) = &self.groups[index]
-            && Arc::ptr_eq(bound, group) && bound_offsets[..] == *offsets { return }
+        if self.groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
+            && self.groups[index].offsets.as_slice() == offsets
+        {
+            return;
+        }
+        for (tex, range) in &group.lazy_views {
+            if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
+                let effects = lazy.step(Event::Read(*range));
+                if !effects.is_empty() {
+                    let shared = self.rec.lock().shared_arc();
+                    shared.clear_effects(tex, effects);
+                }
+            }
+        }
         self.keep.push(group.clone());
-        self.groups[index] = Some((group.clone(), offsets.to_vec()));
+        for uses in &group.texture_uses { self.keep.use_texture(uses); }
+        self.groups[index].group = Some(group.clone());
+        self.groups[index].offsets.set_slice(offsets);
         self.dirty |= 1 << index;
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
@@ -237,8 +275,31 @@ impl ComputePassInterface for MetalComputePass {
         let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
         self.raw.dispatchThreadgroups_threadsPerThreadgroup(groups, pipeline.workgroup);
     }
-    fn dispatch_workgroups_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) {
-        super::unsupported!("indirect dispatches")
+    fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
+        let buffer = indirect_buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+        let raw = buffer.raw();
+        let offset = match crate::indirect::validate_dispatch(buffer.usage, indirect_offset, raw.size) {
+            Ok(offset) => offset,
+            Err(error) => {
+                if !self.rec.lock().shared().capture_error(wgpu::ErrorFilter::Validation, error.clone()) {
+                    panic!("{error}");
+                }
+                return;
+            }
+        };
+        self.flush();
+        let Some(workgroup) = self.pipeline.as_ref().map(|p| p.workgroup) else { return };
+        // SAFETY: `offset` is 4-byte aligned and `offset..offset + 12` fits within `raw.size`
+        // (validated above), `raw` stays alive in `self.keep` until the command buffer completes,
+        // and `workgroup` matches the bound compute pipeline's entry point.
+        unsafe {
+            self.raw.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                &raw.raw,
+                offset,
+                workgroup,
+            );
+        }
+        self.keep.push(raw);
     }
     fn transition_resources<'a>(&mut self, _: &mut dyn Iterator<Item = wgpu::wgt::BufferTransition<&'a DispatchBuffer>>,
         _: &mut dyn Iterator<Item = wgpu::wgt::TextureTransition<&'a DispatchTextureView>>) {}

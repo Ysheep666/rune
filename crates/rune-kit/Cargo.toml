@@ -59,6 +59,10 @@ name = "scroll_x"
 required-features = ["markdown"]
 
 [[example]]
+name = "markdown_math"
+required-features = ["markdown", "math"]
+
+[[example]]
 name = "markdown_resize"
 required-features = ["markdown", "frame-profile"]
 
@@ -69,6 +73,14 @@ required-features = ["markdown", "frame-profile"]
 [[example]]
 name = "layout_text_cost"
 required-features = ["markdown", "frame-profile"]
+
+[[example]]
+name = "mermaid_snap"
+required-features = ["mermaid"]
+
+[[example]]
+name = "markdown_large_bench"
+required-features = ["markdown"]
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
@@ -87,7 +99,14 @@ name = "a11y"
 name = "integration"
 
 [[test]]
+name = "labels"
+
+[[test]]
 name = "markdown"
+required-features = ["markdown"]
+
+[[test]]
+name = "rest_memory"
 required-features = ["markdown"]
 
 [[test]]

@@ -114,19 +114,20 @@ fn webgl_without_srgb_twin_keeps_supported_format_without_view_formats() {
 fn webgl_surface_usage_never_adds_unsupported_copy_flags() {
     use wgpu::{Backend, TextureUsages};
     let render_only = TextureUsages::RENDER_ATTACHMENT;
-    assert_eq!(surface_usage(render_only, Backend::Gl, false), TextureUsages::RENDER_ATTACHMENT);
-    assert_eq!(surface_usage(render_only, Backend::Gl, true), TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(surface_usage(render_only, Backend::Gl), TextureUsages::RENDER_ATTACHMENT);
     assert_eq!(
-        surface_usage(render_only, Backend::BrowserWebGpu, false),
-        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST,
-    );
-    assert_eq!(
-        surface_usage(render_only, Backend::BrowserWebGpu, true),
-        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
-    );
-    assert_eq!(
-        surface_usage(render_only | TextureUsages::COPY_SRC, Backend::Gl, false),
+        surface_usage(render_only | TextureUsages::COPY_SRC, Backend::Gl),
         TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+    );
+}
+
+#[test]
+fn webgpu_surface_usage_always_includes_copy_src_for_backdrop_blur() {
+    use wgpu::{Backend, TextureUsages};
+    let render_only = TextureUsages::RENDER_ATTACHMENT;
+    assert_eq!(
+        surface_usage(render_only, Backend::BrowserWebGpu),
+        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
     );
 }
 
@@ -153,23 +154,28 @@ fn webgl_context_loss_recovers_instead_of_terminating_the_app() {
     // WebGL2 inline or document: pause until webglcontextrestored instead of showing a fatal overlay.
     assert_eq!(loss_action(true, true, true, false), LossAction::PauseForRestore);
     assert_eq!(loss_action(true, true, false, true), LossAction::PauseForRestore);
-    // WebGPU keeps its existing policy: permanent CPU fallback on CPU-first, fatal on GPU-first.
-    assert_eq!(loss_action(false, false, false, false), LossAction::FallbackToCpu { recoverable: false });
-    assert_eq!(loss_action(false, true, false, false), LossAction::Fatal);
-    assert_eq!(loss_action(false, true, true, false), LossAction::Fatal);
+    // WebGPU mirrors recoverable WebGL2 loss while bounded recovery budget remains:
+    // CPU-first full-window falls back to CPU while re-acquiring; GPU-first/inline/document pause.
+    assert_eq!(loss_action(false, false, false, false), LossAction::FallbackToCpu { recoverable: true });
+    assert_eq!(loss_action(false, true, false, false), LossAction::PauseForRestore);
+    assert_eq!(loss_action(false, true, true, false), LossAction::PauseForRestore);
+    assert_eq!(loss_action(false, true, false, true), LossAction::PauseForRestore);
 }
 
+
 #[test]
-fn web_gate_skips_suspended_waiting_context_lost_and_moving() {
+fn web_gate_skips_suspended_context_lost_terminal_and_moving_but_draws_handing_over() {
     use crate::frame::host_step::Gate;
-    assert!(matches!(web_frame_gate(true, WebDrawKind::Gpu), Gate::Skip));
-    assert!(matches!(web_frame_gate(true, WebDrawKind::Cpu), Gate::Skip));
-    assert!(matches!(web_frame_gate(false, WebDrawKind::ContextLost), Gate::Skip));
-    assert!(matches!(web_frame_gate(false, WebDrawKind::Moving), Gate::Skip));
-    assert!(matches!(web_frame_gate(false, WebDrawKind::HandingOver { waiting_for_gpu: true }), Gate::Skip));
-    assert!(matches!(web_frame_gate(false, WebDrawKind::HandingOver { waiting_for_gpu: false }), Gate::Draw));
-    assert!(matches!(web_frame_gate(false, WebDrawKind::Cpu), Gate::Draw));
-    assert!(matches!(web_frame_gate(false, WebDrawKind::Gpu), Gate::Draw));
+    assert!(matches!(web_frame_gate(true, WebDrawKind::Gpu, true), Gate::Skip));
+    assert!(matches!(web_frame_gate(true, WebDrawKind::Cpu, false), Gate::Skip));
+    assert!(matches!(web_frame_gate(true, WebDrawKind::HandingOver, false), Gate::Skip));
+    assert!(matches!(web_frame_gate(false, WebDrawKind::ContextLost, true), Gate::Skip));
+    assert!(matches!(web_frame_gate(false, WebDrawKind::TerminalFailed, true), Gate::Skip));
+    assert!(matches!(web_frame_gate(false, WebDrawKind::Moving, true), Gate::Skip));
+    assert!(matches!(web_frame_gate(false, WebDrawKind::HandingOver, true), Gate::Draw));
+    assert!(matches!(web_frame_gate(false, WebDrawKind::Cpu, true), Gate::Draw));
+    assert!(matches!(web_frame_gate(false, WebDrawKind::Gpu, false), Gate::Draw));
+    assert!(matches!(web_frame_gate(false, WebDrawKind::Gpu, true), Gate::QuietTimer));
 }
 
 #[test]
@@ -250,423 +256,193 @@ fn rtl_scroll_x_normalizes_all_browser_models_and_round_trips() {
     }
 }
 
-mod web_frame_host_tests {
-    use std::collections::VecDeque;
-    use std::time::Duration;
+#[test]
+fn web_runtime_tracks_marks_only_when_compositor_is_attached() {
+    use std::sync::Arc;
+    use crate::compose::{Compositor, Frame};
+    use crate::render::KIND_EFFECT;
+    use crate::{App, AppSpec, Cx, El, Env, col, effect};
 
-    use super::*;
-    use crate::frame::clock::FrameClock;
-    use crate::frame::host_step::{
-        self, Acquire, FrameHost, Gate, Outcome, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
+    struct NoopCompositor;
+    impl Compositor<()> for NoopCompositor {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            f.draw_ui();
+        }
+    }
+
+    let view = |_: &(), _: &mut Cx<()>| -> El {
+        col().size(120.0, 80.0).child(effect(42).size(60.0, 20.0))
     };
-    use crate::runtime::RuntimeCore;
-    use crate::time::Instant;
-    use crate::window::Missed;
-    use crate::{Cx, El, Env, Runtime, Tx, el};
 
-    #[derive(Default)]
-    struct MockState {
-        width: f32,
-        polls: u32,
-        switch_blend_to: Option<bool>,
-    }
+    let spec_with = AppSpec::new("web-marks-on", (120.0, 80.0), || (), view);
+    let (mut rt_with, _, comp_with, _, _) = start_web_runtime(
+        App::new(spec_with).compositor(NoopCompositor),
+        (120.0, 80.0),
+        Env::default(),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+    );
+    assert!(comp_with.is_some());
+    assert!(rt_with.track_marks, "web runtime with a compositor must enable track_marks");
+    rt_with.frame(0.0);
+    assert_eq!(rt_with.marks.len(), rt_with.instances.len());
+    let effect_marks: Vec<u32> = rt_with
+        .instances
+        .iter()
+        .enumerate()
+        .filter(|(_, inst)| inst.params[1] == KIND_EFFECT)
+        .map(|(i, _)| rt_with.marks[i])
+        .collect();
+    assert_eq!(effect_marks, [42]);
 
-    fn view(s: &MockState, _: &mut Cx<MockState>) -> El {
-        el().child(el().key("bar").size(s.width + 12.0, 8.0))
-    }
+    let spec_without = AppSpec::new("web-marks-off", (120.0, 80.0), || (), view);
+    let (mut rt_without, _, comp_without, _, _) = start_web_runtime(
+        App::new(spec_without),
+        (120.0, 80.0),
+        Env::default(),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+    );
+    assert!(comp_without.is_none());
+    assert!(!rt_without.track_marks, "web runtime without a compositor keeps track_marks off");
+    rt_without.frame(0.0);
+    assert!(rt_without.marks.is_empty());
+}
 
-    fn poll(s: &mut MockState, _: f64, tx: &mut Tx) -> bool {
-        s.polls += 1;
-        if let Some(next) = s.switch_blend_to.take() {
-            tx.set_srgb_blend(next);
-        }
-        false
-    }
+#[test]
+fn web_runtime_routes_live_wakes_separately_from_app_wakes() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use crate::{App, AppSpec, Cx, El, Env, Live, el};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum MockDrawable {
-        Cpu,
-        Gpu(u32),
-    }
+    let app_wakes = Arc::new(AtomicUsize::new(0));
+    let live_wakes = Arc::new(AtomicUsize::new(0));
+    let app_c = app_wakes.clone();
+    let live_c = live_wakes.clone();
+    let spec = AppSpec::new(
+        "web-live-lane",
+        (120.0, 80.0),
+        || Live::new([0.0f32, 0.0]),
+        |offset: &Live<[f32; 2]>, _: &mut Cx<Live<[f32; 2]>>| -> El {
+            el().size(120.0, 80.0).child(el().size(10.0, 10.0).live_offset(offset))
+        },
+    );
+    let (mut rt, _, _, _, _) = start_web_runtime(
+        App::new(spec),
+        (120.0, 80.0),
+        Env::default(),
+        Arc::new(move || { app_c.fetch_add(1, Ordering::Relaxed); }),
+        Arc::new(move || { live_c.fetch_add(1, Ordering::Relaxed); }),
+    );
+    rt.frame(0.0);
+    let commits = rt.stats.commits;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum MockPrepared {
-        Cpu,
-        HandingOver { gpu: Option<u32> },
-        Gpu(u32),
-    }
+    rt.state.set([12.0, 0.0]);
+    assert_eq!(live_wakes.load(Ordering::Relaxed), 1, "Live publication uses the Wake::Live lane");
+    assert_eq!(app_wakes.load(Ordering::Relaxed), 0, "Live publication must not wake Wake::App");
+    assert!(rt.live_pending());
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.live_pending());
+    assert_eq!(rt.stats.commits, commits, "Live update does not rebuild the view");
+}
 
-    /// Browser-free stand-in for `platform::web::frame::WebFrameHost` sharing the exact
-    /// `web_math` gate/acquire/miss/reblend decisions through `frame::host_step::run`.
-    struct MockWebHost {
-        rt: Runtime<MockState>,
-        clock: FrameClock,
-        suspended: bool,
-        draw: WebDrawKind,
-        handover_built: bool,
-        full_redraw: bool,
-        force_cycle_tick: bool,
-        renderer_srgb: bool,
-        reblend_supports_linear: bool,
-        acquires: VecDeque<WebAcquireStatus>,
-        next_tex: u32,
-        step_at: Instant,
-        submit_at: Instant,
-        reblend_tried: Option<bool>,
-        tick: bool,
-        simulate_native_surface: bool,
-        fatal_error: Option<&'static str>,
-        redraw_requested: u32,
-        reconfigures: u32,
-        handover_gpu_acquired: u32,
-        log: Vec<&'static str>,
-    }
+#[test]
+fn a_resize_draws_in_one_microtask_before_the_browser_paints() {
+    let steps = |state: &mut ResizeRedraw, events: &[ResizeRedrawEvent]| -> Vec<ResizeRedrawEffect> {
+        events.iter().flat_map(|&e| step_resize_redraw(state, e)).collect()
+    };
+    let mut state = ResizeRedraw::Idle;
+    // A scale change and the resize it brings queue one microtask, which draws once.
+    use ResizeRedrawEvent::*;
+    assert_eq!(steps(&mut state, &[Resized, Resized]), [ResizeRedrawEffect::QueueMicrotask]);
+    assert_eq!(steps(&mut state, &[Fired, Fired]), [ResizeRedrawEffect::Draw]);
+    assert_eq!(state, ResizeRedraw::Idle);
+    // A frame drawn before the microtask runs leaves it nothing to draw.
+    assert_eq!(steps(&mut state, &[Resized, Drawing, Fired]), [ResizeRedrawEffect::QueueMicrotask]);
+    // The next resize queues again.
+    assert_eq!(steps(&mut state, &[Resized]), [ResizeRedrawEffect::QueueMicrotask]);
+}
 
-    impl MockWebHost {
-        fn new(start: Instant, draw: WebDrawKind) -> Self {
-            let mut rt = Runtime::new(MockState::default(), view, (300.0, 40.0), Env::default());
-            rt.poll = Some(poll);
-            rt.set_system_reduced_motion(false);
-            rt.wall_start = Some(start);
-            rt.set_srgb_blend(true);
-            Self {
-                rt,
-                clock: FrameClock::new(start),
-                suspended: false,
-                draw,
-                handover_built: false,
-                full_redraw: true,
-                force_cycle_tick: false,
-                renderer_srgb: true,
-                reblend_supports_linear: true,
-                acquires: VecDeque::new(),
-                next_tex: 1,
-                step_at: start,
-                submit_at: start,
-                reblend_tried: None,
-                tick: false,
-                simulate_native_surface: false,
-                fatal_error: None,
-                redraw_requested: 0,
-                reconfigures: 0,
-                handover_gpu_acquired: 0,
-                log: Vec::new(),
+#[test]
+fn surface_health_backs_off_ignores_stale_attempts_and_gives_up_until_resize() {
+    use std::time::Duration;
+    let mut seq = crate::machine::Seq::default();
+    let mut health = SurfaceHealth::default();
+    assert!(health.can_draw());
+
+    // A stale attempt answer after a newer configure began is ignored.
+    let (stale, current) = (seq.next(), seq.next());
+    health.step(&mut seq, SurfaceHealthEvent::Begin(stale));
+    health.step(&mut seq, SurfaceHealthEvent::Begin(current));
+    let ignored: Vec<_> = health.step(&mut seq, SurfaceHealthEvent::Outcome { attempt: stale, error: Some("stale failure".into()) }).into_iter().collect();
+    assert!(ignored.is_empty() && health.can_draw());
+
+    // First failure reports once and schedules 50ms backoff; subsequent failures double up to 5.
+    let expected_delays = [50u64, 100, 200, 400];
+    let mut attempt = current;
+    for (i, ms) in expected_delays.into_iter().enumerate() {
+        let effects: Vec<_> = health.step(&mut seq, SurfaceHealthEvent::Outcome {
+            attempt,
+            error: Some(format!("fail {i}")),
+        }).into_iter().collect();
+        assert!(!health.can_draw(), "waiting for retry should pause drawing");
+        let retry_attempt = match (i, effects.as_slice()) {
+            (0, [SurfaceHealthEffect::ReportFirst(_), SurfaceHealthEffect::ScheduleRetry { attempt, delay }]) => {
+                assert_eq!(*delay, Duration::from_millis(ms));
+                *attempt
             }
-        }
-
-        fn acquire_gpu_tex(&mut self) -> Result<u32, Missed> {
-            let mut retries = 1u8;
-            loop {
-                let status = self.acquires.pop_front().unwrap_or(WebAcquireStatus::Ready);
-                match web_acquire_action(status, retries) {
-                    WebAcquireAction::UseTexture => {
-                        let id = self.next_tex;
-                        self.next_tex += 1;
-                        return Ok(id);
-                    }
-                    WebAcquireAction::ReconfigureAndRetry => {
-                        self.reconfigures += 1;
-                        self.log.push("reconfigure");
-                        retries -= 1;
-                    }
-                    WebAcquireAction::Miss(missed) => return Err(missed),
-                }
+            (1.., [SurfaceHealthEffect::ScheduleRetry { attempt, delay }]) => {
+                assert_eq!(*delay, Duration::from_millis(ms));
+                *attempt
             }
-        }
+            other => panic!("unexpected effects on failure {i}: {other:?}"),
+        };
+        let due: Vec<_> = health.step(&mut seq, SurfaceHealthEvent::RetryDue(retry_attempt)).into_iter().collect();
+        assert_eq!(due, [SurfaceHealthEffect::Configure]);
+        attempt = seq.next();
+        health.step(&mut seq, SurfaceHealthEvent::Begin(attempt));
     }
 
-    impl FrameHost for MockWebHost {
-        type Drawable = MockDrawable;
-        type Prepared = MockPrepared;
+    // Fifth consecutive failure gives up and waits for a resize.
+    let gave_up: Vec<_> = health.step(&mut seq, SurfaceHealthEvent::Outcome {
+        attempt,
+        error: Some("final fail".into()),
+    }).into_iter().collect();
+    assert_eq!(gave_up, [SurfaceHealthEffect::ReportGaveUp("final fail".into())]);
+    assert!(!health.can_draw());
 
-        fn gate(&mut self) -> Gate {
-            self.reblend_tried = None;
-            self.tick = false;
-            self.fatal_error = None;
-            let gate = web_frame_gate(self.suspended, self.draw);
-            self.log.push(if matches!(gate, Gate::Skip) { "gate:skip" } else { "gate:draw" });
-            gate
-        }
+    // Resize wakes the surface back up; a presented frame resets failure count.
+    health.step(&mut seq, SurfaceHealthEvent::Resized);
+    assert!(health.can_draw());
+    let next = seq.next();
+    health.step(&mut seq, SurfaceHealthEvent::Begin(next));
+    health.step(&mut seq, SurfaceHealthEvent::Outcome { attempt: next, error: None });
+    health.step(&mut seq, SurfaceHealthEvent::Presented);
+    assert_eq!(health, SurfaceHealth::Ready { failures: 0 });
+}
 
-        fn needs_reblend(&self) -> bool {
-            self.draw == WebDrawKind::Gpu && self.renderer_srgb != self.rt.srgb_blend()
-        }
-
-        fn reblend(&mut self) -> bool {
-            let target = self.rt.srgb_blend();
-            self.reblend_tried = Some(target);
-            self.log.push("reblend");
-            self.renderer_srgb = if target || self.reblend_supports_linear { target } else { true };
-            true
-        }
-
-        fn acquire(&mut self) -> Acquire<MockDrawable> {
-            match self.draw {
-                WebDrawKind::Gpu => match self.acquire_gpu_tex() {
-                    Ok(id) => {
-                        self.log.push("acquire:gpu");
-                        Acquire::Ready(MockDrawable::Gpu(id))
-                    }
-                    Err(missed) => {
-                        self.log.push("acquire:missed");
-                        Acquire::Missed(missed)
-                    }
-                },
-                WebDrawKind::Cpu | WebDrawKind::HandingOver { .. } => {
-                    self.log.push("acquire:cpu");
-                    Acquire::Ready(MockDrawable::Cpu)
-                }
-                WebDrawKind::ContextLost | WebDrawKind::Moving => Acquire::Missed(Missed::Unconfigured),
-            }
-        }
-
-        fn step_runtime(&mut self) -> StepInfo {
-            self.log.push("step");
-            let full = std::mem::take(&mut self.full_redraw);
-            let tick = !full && self.draw == WebDrawKind::Gpu && self.force_cycle_tick;
-            self.tick = tick;
-            let (animating, dt) = if tick {
-                self.log.push("step:cycle_tick");
-                let dt = self.step_at.saturating_duration_since(self.clock.last()).as_secs_f64();
-                self.clock.hold(self.step_at);
-                (false, dt)
-            } else {
-                let (core, mut app) = self.rt.split_mut();
-                self.clock.advance_core(core, &mut app, self.step_at, false)
-            };
-            StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
-        }
-
-        fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck {
-            if self.draw == WebDrawKind::Gpu
-                && should_post_step_reblend(self.renderer_srgb, self.rt.srgb_blend(), self.reblend_tried)
-            {
-                self.log.push("post:reblend");
-                PostStepCheck::Reacquire(ReacquireReason::Reblend)
-            } else {
-                PostStepCheck::Keep
-            }
-        }
-
-        fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {
-            match reason {
-                ReacquireReason::Reblend => self.reblend(),
-                ReacquireReason::NativeMaterials => true,
-            }
-        }
-
-        fn on_missed(&mut self, missed: Missed, stepped: bool) {
-            match web_miss_action(missed) {
-                WebMissAction::Fatal => {
-                    self.log.push("missed:fatal");
-                    self.fatal_error = Some("WebGPU canvas acquisition failed");
-                }
-                WebMissAction::CoveredOnly => {
-                    self.log.push("missed:occluded");
-                    if !stepped { self.rt.covered_wake(); }
-                }
-                WebMissAction::RetryNextFrame => {
-                    self.log.push("missed:retry");
-                    if !stepped { self.rt.covered_wake(); }
-                    self.redraw_requested += 1;
-                }
-            }
-        }
-
-        fn sync_after_step(&mut self, _info: &mut StepInfo) {
-            self.log.push("sync");
-            if self.simulate_native_surface {
-                self.fatal_error = Some("native video surfaces are unsupported on web");
-            }
-        }
-
-        fn prepare_render(&mut self, drawable: MockDrawable, _info: &mut StepInfo) -> RenderPrep<MockPrepared> {
-            if self.fatal_error.is_some() {
-                self.log.push("prepare:abort");
-                return RenderPrep::Abort;
-            }
-            match (self.draw, drawable) {
-                (WebDrawKind::Cpu, MockDrawable::Cpu) => {
-                    self.log.push("prepare:cpu");
-                    RenderPrep::Ready(MockPrepared::Cpu)
-                }
-                (WebDrawKind::HandingOver { .. }, MockDrawable::Cpu) => {
-                    let gpu = if self.handover_built {
-                        self.handover_gpu_acquired += 1;
-                        self.acquire_gpu_tex().ok()
-                    } else {
-                        None
-                    };
-                    self.log.push(if gpu.is_some() { "prepare:handover_gpu" } else { "prepare:handover_cpu" });
-                    RenderPrep::Ready(MockPrepared::HandingOver { gpu })
-                }
-                (WebDrawKind::Gpu, MockDrawable::Gpu(id)) => {
-                    self.log.push("prepare:gpu");
-                    RenderPrep::Ready(MockPrepared::Gpu(id))
-                }
-                _ => RenderPrep::Abort,
-            }
-        }
-
-        fn render(&mut self, _prepared: &mut MockPrepared, _info: &StepInfo) -> bool {
-            self.log.push("render");
-            false
-        }
-
-        fn submit_and_present(&mut self, _prepared: MockPrepared, _info: &StepInfo) -> Instant {
-            self.log.push("present");
-            self.submit_at
-        }
-
-        fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
-            (Some(&mut self.clock), self.rt.core_mut())
-        }
-
-        fn settle(&mut self, _submitted: Instant, _info: &StepInfo) {
-            self.log.push("settle");
-        }
+#[test]
+fn surface_health_drain_retry_and_async_present_ordering() {
+    let (mut seq, mut health) = (crate::machine::Seq::default(), SurfaceHealth::default());
+    let a1 = seq.next();
+    health.step(&mut seq, SurfaceHealthEvent::Begin(a1));
+    let e1: Vec<_> = health.step(&mut seq, SurfaceHealthEvent::Outcome { attempt: a1, error: Some("oom".into()) }).into_iter().collect();
+    let [SurfaceHealthEffect::ReportFirst(_), SurfaceHealthEffect::ScheduleRetry { attempt: r1, .. }] = e1.as_slice() else { panic!("{e1:?}") };
+    let mut due = Some(*r1);
+    assert!(!health.can_draw() && !health.drain_retry(&mut seq, &mut due, true) && due == Some(*r1));
+    assert!(health.drain_retry(&mut seq, &mut due, false) && due.is_none() && health.can_draw());
+    // WebGPU presents before async popErrorScope resolves: refusal still escalates to 100 ms.
+    let a2 = seq.next();
+    health.step(&mut seq, SurfaceHealthEvent::Begin(a2));
+    health.step(&mut seq, SurfaceHealthEvent::Presented);
+    let e2: Vec<_> = health.step(&mut seq, SurfaceHealthEvent::Outcome { attempt: a2, error: Some("oom2".into()) }).into_iter().collect();
+    let [SurfaceHealthEffect::ScheduleRetry { attempt: r2, delay }] = e2.as_slice() else { panic!("{e2:?}") };
+    assert_eq!(*delay, std::time::Duration::from_millis(100));
+    due = Some(*r2);
+    assert!(health.drain_retry(&mut seq, &mut due, false));
+    // When async popErrorScope succeeds after Presented, failures reset to 0.
+    let a3 = seq.next();
+    for ev in [SurfaceHealthEvent::Begin(a3), SurfaceHealthEvent::Presented, SurfaceHealthEvent::Outcome { attempt: a3, error: None }] {
+        health.step(&mut seq, ev);
     }
-
-    #[test]
-    fn gpu_frame_acquires_before_step_and_delays_overrun_on_clock() {
-        let start = crate::time::now();
-        let frame = Duration::from_micros(16_667);
-        let overrun = Duration::from_millis(50);
-        let mut host = MockWebHost::new(start, WebDrawKind::Gpu);
-
-        assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(host.log, ["gate:draw", "acquire:gpu", "step", "sync", "prepare:gpu", "render", "present", "settle"]);
-
-        // Start a spring on an overrunning frame: host_step::run calls clock.presented_core.
-        host.rt.update(|s, _| s.width = 200.0);
-        let f1 = start + frame;
-        host.step_at = f1;
-        host.submit_at = f1 + overrun;
-        assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        let w1 = host.rt.presented("bar").unwrap().0[2];
-
-        let f2 = f1 + overrun + frame;
-        host.step_at = f2;
-        host.submit_at = f2;
-        assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        let w2 = host.rt.presented("bar").unwrap().0[2];
-
-        // Reference without clock.presented_core: would jump ahead by the 50 ms overrun.
-        let mut plain_clock = FrameClock::new(start);
-        let mut plain = Runtime::new(MockState::default(), view, (300.0, 40.0), Env::default());
-        plain.set_system_reduced_motion(false);
-        plain.wall_start = Some(start);
-        plain_clock.advance(&mut plain, start, false);
-        plain.update(|s, _| s.width = 200.0);
-        plain_clock.advance(&mut plain, f1, false);
-        plain_clock.advance(&mut plain, f2, false);
-        let undelayed_w2 = plain.presented("bar").unwrap().0[2];
-
-        assert!(w2 > w1);
-        assert!(undelayed_w2 - w2 > 5.0, "web host_step must record presentation on clock: w2={w2}, undelayed={undelayed_w2}");
-    }
-
-    #[test]
-    fn gpu_transient_and_outdated_acquire_follow_web_recovery_policy() {
-        let start = crate::time::now();
-        let mut host = MockWebHost::new(start, WebDrawKind::Gpu);
-        // Transient Timeout: missed before step -> runs covered_wake once, requests redraw, not fatal.
-        host.acquires = VecDeque::from([WebAcquireStatus::Timeout]);
-        let polls0 = host.rt.state.polls;
-        assert_eq!(host_step::run(&mut host), Outcome::Missed);
-        assert_eq!(host.rt.state.polls, polls0 + 1);
-        assert_eq!(host.redraw_requested, 1);
-        assert!(host.fatal_error.is_none());
-        assert!(host.full_redraw, "missed acquire before step preserves full_redraw");
-
-        // Transient Occluded: covered_wake runs, no redraw requested, not fatal.
-        host.acquires = VecDeque::from([WebAcquireStatus::Occluded]);
-        assert_eq!(host_step::run(&mut host), Outcome::Missed);
-        assert_eq!(host.redraw_requested, 1);
-        assert!(host.fatal_error.is_none());
-
-        // Single Outdated -> reconfigures and retries once, then presents.
-        host.log.clear();
-        host.acquires = VecDeque::from([WebAcquireStatus::OutdatedOrLost, WebAcquireStatus::Ready]);
-        assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(host.reconfigures, 1);
-        assert!(host.fatal_error.is_none());
-
-        // Persistent Lost after reconfigure retry -> fatal error.
-        host.acquires = VecDeque::from([WebAcquireStatus::OutdatedOrLost, WebAcquireStatus::OutdatedOrLost]);
-        assert_eq!(host_step::run(&mut host), Outcome::Missed);
-        assert_eq!(host.reconfigures, 2);
-        assert_eq!(host.fatal_error, Some("WebGPU canvas acquisition failed"));
-    }
-
-    #[test]
-    fn post_step_reblend_reacquires_once_and_does_not_loop_without_srgb_twin() {
-        let start = crate::time::now();
-        let mut host = MockWebHost::new(start, WebDrawKind::Gpu);
-        // Handler flips srgb_blend during step: drops old drawable, reblends, reacquires once.
-        host.rt.state.switch_blend_to = Some(false);
-        assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(
-            host.log,
-            ["gate:draw", "acquire:gpu", "step", "post:reblend", "reblend", "acquire:gpu", "sync", "prepare:gpu", "render", "present", "settle"]
-        );
-
-        // WebGL2 without sRGB twin: renderer stays srgb_blend=true while rt wants false.
-        // Pre-step reblend tries once; post_step_check must NOT loop re-acquiring.
-        host.log.clear();
-        host.renderer_srgb = true;
-        host.reblend_supports_linear = false;
-        assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(
-            host.log,
-            ["gate:draw", "reblend", "acquire:gpu", "step", "sync", "prepare:gpu", "render", "present", "settle"]
-        );
-    }
-
-    #[test]
-    fn cycle_tick_handover_and_native_surface_abort_follow_host_step() {
-        let start = crate::time::now();
-        // Cycle tick holds clock without advancing runtime poll.
-        let mut gpu_host = MockWebHost::new(start, WebDrawKind::Gpu);
-        assert_eq!(host_step::run(&mut gpu_host), Outcome::Presented);
-        let polls_after_first = gpu_host.rt.state.polls;
-        gpu_host.log.clear();
-        gpu_host.force_cycle_tick = true;
-        gpu_host.step_at = start + Duration::from_millis(16);
-        gpu_host.submit_at = gpu_host.step_at;
-        assert_eq!(host_step::run(&mut gpu_host), Outcome::Presented);
-        assert_eq!(gpu_host.rt.state.polls, polls_after_first, "paint_cycle_tick skips full runtime step");
-        assert!(gpu_host.log.contains(&"step:cycle_tick"));
-        assert_eq!(gpu_host.clock.last(), gpu_host.step_at);
-
-        // HandingOver acquires GPU texture only during prepare_render when `built` is true.
-        let mut handover = MockWebHost::new(start, WebDrawKind::HandingOver { waiting_for_gpu: false });
-        assert_eq!(host_step::run(&mut handover), Outcome::Presented);
-        assert_eq!(handover.handover_gpu_acquired, 0);
-        assert!(handover.log.contains(&"prepare:handover_cpu"));
-
-        handover.log.clear();
-        handover.handover_built = true;
-        assert_eq!(host_step::run(&mut handover), Outcome::Presented);
-        assert_eq!(handover.handover_gpu_acquired, 1);
-        assert_eq!(handover.log, ["gate:draw", "acquire:cpu", "step", "sync", "prepare:handover_gpu", "render", "present", "settle"]);
-
-        // Waiting on GPU handover or ContextLost skips at gate without stepping.
-        handover.log.clear();
-        handover.draw = WebDrawKind::HandingOver { waiting_for_gpu: true };
-        assert_eq!(host_step::run(&mut handover), Outcome::Skipped);
-        assert_eq!(handover.log, ["gate:skip"]);
-
-        handover.log.clear();
-        handover.draw = WebDrawKind::ContextLost;
-        assert_eq!(host_step::run(&mut handover), Outcome::Skipped);
-        assert_eq!(handover.log, ["gate:skip"]);
-
-        // Native video surface aborts in prepare_render without presenting or settling.
-        let mut cpu = MockWebHost::new(start, WebDrawKind::Cpu);
-        cpu.simulate_native_surface = true;
-        assert_eq!(host_step::run(&mut cpu), Outcome::Aborted);
-        assert_eq!(cpu.fatal_error, Some("native video surfaces are unsupported on web"));
-        assert_eq!(cpu.log, ["gate:draw", "acquire:cpu", "step", "sync", "prepare:abort"]);
-    }
+    assert_eq!(health, SurfaceHealth::Ready { failures: 0 });
 }

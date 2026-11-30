@@ -23,6 +23,7 @@ pub mod glass;
 mod gpu;
 mod render;
 mod targets;
+mod timing;
 
 pub use glass::Glass;
 pub use glass::GlassLight;
@@ -32,6 +33,7 @@ use gpu::{BindCache, bgl, bind, compute, gi_section, layout, module, texture, tv
 use targets::Targets;
 
 use bytemuck::{Pod, Zeroable};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_LIGHTS: usize = 8;
 pub const FLAG_OCCLUDER: u32 = 1;
@@ -39,6 +41,8 @@ pub const FLAG_EMISSIVE: u32 = 2;
 pub const FLAG_RAISED: u32 = 4;
 /// Seen only by the GI tracer's distance field: marks where [`Scene::emission`] may glow. Never a surface.
 pub const FLAG_GI_HINT: u32 = 8;
+/// Its own pixels skip lighting and show the designed colour; it still casts, occludes and glows into the GI.
+pub const FLAG_UNLIT: u32 = 16;
 
 /// One lit primitive, in device pixels. Mirrors Rune's `Instance` rect/radii plus lighting fields.
 #[repr(C)]
@@ -129,6 +133,22 @@ impl Prim {
         self.emit = [rgb[0], rgb[1], rgb[2], 0.0];
         let on = rgb.iter().any(|c| *c > 0.0);
         self.set(FLAG_EMISSIVE, on)
+    }
+
+    /// Draw this surface at its designed colour: no ambient, direct light, GI or specular on its own pixels (text
+    /// on it too); exposure and the air in front (shafts, bulbs) still apply. With `emissive`, a glowing element
+    /// that lights its neighbours but keeps its hue under a lamp.
+    ///
+    /// ```
+    /// use rune_light::{FLAG_EMISSIVE, FLAG_UNLIT, Prim};
+    ///
+    /// let glow = Prim::rect(16.0, 16.0, 80.0, 32.0)
+    ///     .emissive([0.06, 0.32, 1.7])
+    ///     .unlit();
+    /// assert_eq!(glow.flags() & (FLAG_EMISSIVE | FLAG_UNLIT), FLAG_EMISSIVE | FLAG_UNLIT);
+    /// ```
+    pub fn unlit(self) -> Prim {
+        self.set(FLAG_UNLIT, true)
     }
 
     /// Turn this rect into a GI hint: the region where the extra emission texture may glow (around an electric
@@ -455,7 +475,14 @@ pub struct LightRenderer {
     scene_bg: BindCache<(wgpu::Buffer, Option<wgpu::TextureView>)>,
     /// Keyed on the prim buffer, base, text and fluence.
     comp_bg: BindCache<(wgpu::Buffer, [wgpu::TextureView; 3])>,
+    /// Made on the first timed frame.
     query: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
+    /// The device has `Features::TIMESTAMP_QUERY`.
+    timestamps: bool,
+    /// Record pass times: set by [`LightRenderer::set_timing`] or the first [`LightRenderer::read_timings`].
+    timing: AtomicBool,
+    /// Whether the last recorded frame wrote timestamps.
+    timed: bool,
     /// Whether the last timed frame ran GI; without it the GI queries aren't written.
     timed_gi: bool,
     /// Compute passes the last `render` recorded.
@@ -492,8 +519,8 @@ pub struct Inspect<'a> {
 }
 
 impl LightRenderer {
-    /// `width`×`height` device px output in `output_format`. Timestamps are recorded when the device has
-    /// `Features::TIMESTAMP_QUERY`.
+    /// `width`×`height` device px output in `output_format`. Pass times are recorded only once timing is on
+    /// ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, output_format: wgpu::TextureFormat) -> LightRenderer {
         use wgpu::ShaderStages as S;
         let c = S::COMPUTE;
@@ -666,23 +693,6 @@ impl LightRenderer {
         );
         let black = black.create_view(&Default::default());
 
-        let query = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("light ts"), ty: wgpu::QueryType::Timestamp, count: QUERIES });
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("light ts resolve"),
-                size: QUERIES as u64 * 8,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("light ts read"),
-                size: QUERIES as u64 * 8,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            (qs, resolve, read)
-        });
-
         let field_size = (width.div_ceil(2), height.div_ceil(2));
         let gi_size = ((width.div_ceil(8)).div_ceil(16) * 16, (height.div_ceil(8)).div_ceil(16) * 16);
         let t = Self::targets(device, width, height, field_size, &frame, prims.buffer(), &lights, &sampler, [&field_bgl, &shadow_bgl]);
@@ -718,7 +728,10 @@ impl LightRenderer {
             t,
             scene_bg: BindCache::new(),
             comp_bg: BindCache::new(),
-            query,
+            query: None,
+            timestamps: device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+            timing: AtomicBool::new(false),
+            timed: false,
             timed_gi: false,
             compute_passes: 0,
             period: queue.get_timestamp_period(),
@@ -726,39 +739,6 @@ impl LightRenderer {
             output_format,
             inspect: false,
         }
-    }
-
-    /// Blocking read of the last submitted frame's pass times. Call after the encoder from `render` was submitted.
-    pub fn read_timings(&self, device: &wgpu::Device) -> Option<Timings> {
-        let (_, _, read) = self.query.as_ref()?;
-        let slice = read.slice(..);
-        // A map that failed (a lost device) shows as `get_mapped_range`'s error below; a lost or
-        // removed device reads as no timings.
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        rune_staging::health::poll(device, wgpu::PollType::wait_indefinitely()).ok()?;
-        let ticks: Vec<u64> = {
-            let data = slice.get_mapped_range().ok()?;
-            bytemuck::cast_slice(&data).to_vec()
-        };
-        read.unmap();
-        let ms = |a: u32, b: u32| ticks[b as usize].saturating_sub(ticks[a as usize]) as f64 * self.period as f64 / 1e6;
-        let gi_ms = |a: u32, b: u32| if self.timed_gi { ms(a, b) } else { 0.0 };
-        let (field, shadows, total) = (ms(1, 2), ms(3, 4), ms(0, self.last_query()));
-        let gi_scene = gi_ms(5, 6);
-        let mut cascades = [0.0; CASCADES as usize];
-        for (n, c) in cascades.iter_mut().enumerate() {
-            *c = gi_ms(7 + 2 * n as u32, 8 + 2 * n as u32);
-        }
-        let fluence = gi_ms(7 + 2 * CASCADES, 8 + 2 * CASCADES);
-        let gi = gi_scene + cascades.iter().sum::<f64>() + fluence;
-        // The surface and composite render passes overlap the compute work on tile GPUs, so they are reported
-        // together as the rest of the frame.
-        Some(Timings { field, shadows, gi, gi_scene, cascades, fluence, raster: (total - field - shadows - gi).max(0.0), total })
-    }
-
-    /// The frame's closing timestamp: after the GI passes, or in the first GI slot when GI didn't run.
-    fn last_query(&self) -> u32 {
-        if self.timed_gi { QUERIES - 1 } else { 5 }
     }
 
     /// The half-resolution visibility texture (2 layers × 4 lights), for debugging and the CPU reference check.

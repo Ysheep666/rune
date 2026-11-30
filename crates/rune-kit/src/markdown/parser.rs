@@ -5,10 +5,12 @@ use super::*;
 
 mod builder;
 mod map;
+#[cfg(feature = "math")]
+mod math;
 mod table;
 
 use builder::{
-    Builder, Container, Fence, InlineKind, ListSlot, MAX_ELEMENT_DEPTH, MAX_FLATTENED_TAIL_ITEMS, QuoteSlot, close, open,
+    Builder, Container, Fence, InlineKind, ListSlot, MAX_ELEMENT_DEPTH, MAX_FLATTENED_TAIL_ITEMS, MAX_TABLE_COLUMNS, QuoteSlot, close, open,
 };
 use map::{code_span_content_range, map_code_span};
 use table::pending_table;
@@ -38,7 +40,7 @@ pub(super) enum Scope {
     Cell,
 }
 
-pub(super) type ParsedDoc = (Vec<Block>, Vec<Source>, Vec<Option<(bool, usize)>>, Vec<Cut>, Vec<usize>, Vec<BlockMap>);
+pub(super) type ParsedDoc = (Vec<Block>, Vec<Source>, Vec<Option<(TaskState, usize)>>, Vec<Cut>, Vec<usize>, Vec<BlockMap>);
 
 /// Where a top-level block starts: the start of its first line, and how many top-level blocks,
 /// [`Source`]s and list items come before it.
@@ -73,13 +75,22 @@ pub(super) const PAD: &str = "\u{202f}\u{202f}";
 /// unicode-bidi: isolate }`, so code reads left to right and moves as one inside Arabic text.
 pub(super) const OPEN: &str = "\u{202f}\u{202f}\u{2066}";
 pub(super) const CLOSE: &str = "\u{2069}\u{202f}\u{202f}";
+/// `OPEN`/`CLOSE` with a leading or trailing zero-width break opportunity (`U+200B`) when the
+/// adjacent character allows a line break that `U+202F` (`GL`) would otherwise suppress.
+pub(super) const BREAK_OPEN: &str = "\u{200b}\u{202f}\u{202f}\u{2066}";
+pub(super) const BREAK_CLOSE: &str = "\u{2069}\u{202f}\u{202f}\u{200b}";
 /// Inside a link, inline code keeps its directional isolate without pill padding (`a code { padding: 0 }`).
 pub(super) const LINK_OPEN: &str = "\u{2066}";
 pub(super) const LINK_CLOSE: &str = "\u{2069}";
 
-/// `text` without inline code's padding and isolates.
+/// `text` without inline code's padding, isolates, and outer break opportunities.
 pub(super) fn unpadded(text: &str) -> String {
-    text.replace(OPEN, "").replace(CLOSE, "").replace(LINK_OPEN, "").replace(LINK_CLOSE, "")
+    text.replace(BREAK_OPEN, "")
+        .replace(BREAK_CLOSE, "")
+        .replace(OPEN, "")
+        .replace(CLOSE, "")
+        .replace(LINK_OPEN, "")
+        .replace(LINK_CLOSE, "")
 }
 
 /// Parses `src` into blocks. Unclosed constructs are closed at the end of input.
@@ -88,7 +99,11 @@ pub fn parse(src: &str) -> Vec<Block> {
 }
 
 pub(super) fn parse_doc(src: &str, autolink: bool) -> ParsedDoc {
-    parse_doc_tail(src, autolink).0
+    parse_doc_with(src, autolink, false)
+}
+
+pub(super) fn parse_doc_with(src: &str, autolink: bool, hard_breaks: bool) -> ParsedDoc {
+    parse_doc_tail(src, autolink, hard_breaks).0
 }
 
 enum SkipMode {
@@ -96,11 +111,15 @@ enum SkipMode {
     ExtraQuotes { start: usize, open: usize },
 }
 
-/// [`parse_doc`], and what the source ends inside.
-pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
+/// [`parse_doc_with`], and what the source ends inside.
+pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (ParsedDoc, Tail) {
     let mut b = Builder::new(autolink);
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let mut events = super::interrupt::list_interrupts(src, Parser::new_ext(src, opts).into_offset_iter());
+    #[cfg(feature = "math")]
+    let (parse_src, mut math) = math::Math::prepare(src, opts);
+    #[cfg(not(feature = "math"))]
+    let parse_src = src;
+    let mut events = super::interrupt::list_interrupts(&parse_src, Parser::new_ext(&parse_src, opts).into_offset_iter());
     let mut skip: Option<SkipMode> = None;
     while let Some((ev, range)) = events.next() {
         if let Some(mode) = &mut skip {
@@ -131,6 +150,18 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
             }
             continue;
         }
+        if b.skip_cell {
+            match ev {
+                Event::End(TagEnd::TableCell) => {
+                    b.skip_cell = false;
+                    continue;
+                }
+                Event::End(TagEnd::TableHead | TagEnd::TableRow | TagEnd::Table) => {
+                    b.skip_cell = false;
+                }
+                _ => continue,
+            }
+        }
         let starts_block = matches!(
             ev,
             Event::Start(
@@ -142,7 +173,11 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
             b.flush_inline();
             let at = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
             b.root_start = at;
-            if !events.made() {
+            #[cfg(feature = "math")]
+            let hold_cut = math.holds_cut(at);
+            #[cfg(not(feature = "math"))]
+            let hold_cut = false;
+            if !events.made() && !hold_cut {
                 b.cuts.push(Cut { at, blocks: b.stack[0].1.len(), sources: b.sources.len(), tasks: b.tasks.len() });
             }
         }
@@ -169,11 +204,19 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
             Event::Start(Tag::Paragraph | Tag::Item) => Tail::Inline(range.start, Scope::Para),
             Event::Start(Tag::Heading { .. }) => Tail::Inline(range.start, Scope::Line),
             // A row short of cells is padded with empty ones after its last.
-            Event::Start(Tag::TableCell) if !range.is_empty() => Tail::Inline(range.start, Scope::Cell),
+            Event::Start(Tag::TableCell)
+                if !range.is_empty() && b.table().is_none_or(|(_, cells, ..)| cells.len() < MAX_TABLE_COLUMNS) =>
+            {
+                Tail::Inline(range.start, Scope::Cell)
+            }
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Tail::Code,
             Event::Start(Tag::Table(_)) | Event::Rule => Tail::None,
             _ => b.tail,
         };
+        #[cfg(feature = "math")]
+        if b.code.is_none() && math.claim(&mut b, src, &ev, &range) {
+            continue;
+        }
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
@@ -200,7 +243,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                             // `rust,ignore` and `ts title="a.ts"` name their language first.
                             let word = info.split(|c: char| c.is_whitespace() || c == ',').next().unwrap_or("");
                             match word.to_ascii_lowercase().as_str() {
-                                "diff" | "patch" => Fence::Diff,
+                                "diff" | "patch" => Fence::Diff(fence_closed(&src[range])),
                                 "mermaid" => Fence::Mermaid(fence_closed(&src[range])),
                                 _ => Fence::Plain((!word.is_empty()).then(|| word.into()), fence_closed(&src[range])),
                             }
@@ -253,13 +296,15 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                         }
                     }
                     let idx = b.tasks.len();
-                    b.tasks.push(None);
+                    b.active = active_box(src, range.start).map(|(at, text_at)| (idx, at, text_at));
+                    b.tasks.push(b.active.map(|(_, at, _)| (TaskState::Active, at)));
                     b.stack.push((Container::Item(idx), Vec::new(), Vec::new()));
                 }
                 Tag::Table(aligns) => {
                     b.flush_inline();
                     let align = aligns
                         .iter()
+                        .take(MAX_TABLE_COLUMNS)
                         .map(|a| match a {
                             Alignment::Center => Align::Center,
                             Alignment::Right => Align::End,
@@ -281,10 +326,15 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                 }
                 Tag::TableCell => {
                     b.flush_inline();
-                    b.inline = Some((InlineKind::Cell, Inline::default(), Vec::new(), SpanMap::default()));
+                    if b.table().is_some_and(|(_, cells, ..)| cells.len() >= MAX_TABLE_COLUMNS) {
+                        b.skip_cell = true;
+                    } else {
+                        b.inline = Some((InlineKind::Cell, Inline::default(), Vec::new(), SpanMap::default()));
+                    }
                 }
                 Tag::Strong => open(&mut b, Style::Strong, None),
                 Tag::Emphasis => open(&mut b, Style::Em, None),
+                Tag::Strikethrough if b.active.is_some_and(|(_, at, end)| (at..end).contains(&range.start)) => b.skip_strike_end = true,
                 Tag::Strikethrough => open(&mut b, Style::Strike, None),
                 Tag::Link { dest_url, .. } => open(&mut b, Style::Link, Some(dest_url.into_string())),
                 Tag::Image { dest_url, title, .. } => {
@@ -326,6 +376,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                     }
                 }
                 TagEnd::Item => {
+                    b.drop_active();
                     b.flush_inline();
                     if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
                         b.pop_container();
@@ -346,6 +397,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                     }
                 },
                 TagEnd::Table => b.pop_container(),
+                TagEnd::Strikethrough if b.skip_strike_end => b.skip_strike_end = false,
                 TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link => close(&mut b),
                 TagEnd::Image => {
                     if let Some(start) = b.image_starts.pop() {
@@ -359,12 +411,35 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                 _ => {}
             },
             Event::Text(t) => {
+                // The `[~]` box is the item's marker, not its text.
+                let (range, t) = match b.past_active(&range) {
+                    None => continue,
+                    Some(0) => (range, &*t),
+                    Some(cut) => (range.start + cut..range.end, &t[cut..]),
+                };
                 if let Some((code, _, map)) = &mut b.code {
                     let start = code.len();
                     code.push_str(&t);
                     map.push(range, start..code.len());
                 } else {
                     let inl = b.inline();
+                    let prev_len = inl.1.text.len();
+                    if let Some(next_ch) = t.chars().next()
+                        && let Some(pad) = inl.1.spans.iter_mut().rev().find(|s| s.2 == Style::CodePad && s.1 == prev_len)
+                        && inl.1.text.get(pad.0..pad.1) == Some(CLOSE)
+                        && should_break_after_code(&inl.1.text[..pad.0], next_ch)
+                    {
+                        inl.1.text.push('\u{200b}');
+                        let new_len = inl.1.text.len();
+                        pad.1 = new_len;
+                        // Any run (such as a link or emphasis) opened right after `CLOSE` starts
+                        // after the zero-width break mark so it does not absorb the code pad.
+                        for o in &mut inl.2 {
+                            if o.start == prev_len {
+                                o.start = new_len;
+                            }
+                        }
+                    }
                     let start = inl.1.text.len();
                     inl.1.text.push_str(&t);
                     inl.3.push(range, start..inl.1.text.len());
@@ -372,9 +447,13 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
             }
             Event::Code(t) => {
                 let code_src = code_span_content_range(src, range, &t);
-                let (open, close) = if b.in_link() { (LINK_OPEN, LINK_CLOSE) } else { (OPEN, CLOSE) };
+                let in_link = b.in_link();
+                let (open, close) = if in_link { (LINK_OPEN, LINK_CLOSE) } else { (OPEN, CLOSE) };
                 let inl = b.inline();
                 let a = inl.1.text.len();
+                if !in_link && inl.1.text.chars().next_back().is_some_and(|prev| should_break_before_code(prev, &t)) {
+                    inl.1.text.push('\u{200b}');
+                }
                 inl.1.text.push_str(open);
                 let start = inl.1.text.len();
                 inl.1.text.push_str(&t);
@@ -385,7 +464,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                 inl.1.spans.push((end, inl.1.text.len(), Style::CodePad));
                 map_code_span(src, code_src, &t, start, &mut inl.3);
             }
-            Event::SoftBreak => {
+            Event::SoftBreak if !hard_breaks => {
                 let inl = b.inline();
                 // The line after an image starts the paragraph that follows it.
                 if inl.1.text.is_empty() {
@@ -395,15 +474,19 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                 inl.1.text.push(' ');
                 inl.3.push(range, start..inl.1.text.len());
             }
-            Event::HardBreak => {
+            Event::HardBreak | Event::SoftBreak => {
                 let inl = b.inline();
+                // The line after an image starts the paragraph that follows it.
+                if matches!(ev, Event::SoftBreak) && inl.1.text.is_empty() {
+                    continue;
+                }
                 let start = inl.1.text.len();
                 inl.1.text.push('\n');
                 inl.3.push(range, start..inl.1.text.len());
             }
             Event::TaskListMarker(checked) => {
                 if let Some((Container::Item(idx), _, _)) = b.stack.last() {
-                    b.tasks[*idx] = Some((checked, range.start));
+                    b.tasks[*idx] = Some((TaskState::from_checked(checked), range.start));
                 }
             }
             Event::Rule => {
@@ -427,12 +510,104 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
     let last_para = b.last_root_para.take();
     let (_, mut blocks, mut maps) = b.stack.pop().unwrap();
     if let (Some(Block::Para(_)), Some(range)) = (blocks.last(), last_para)
-        && let Some((t, map)) = pending_table(&src[range.start..], range.start, autolink)
+        && let Some((t, map)) = pending_table(&src[range.start..], range.start, autolink, hard_breaks)
     {
         *blocks.last_mut().unwrap() = Block::Table(t);
         *maps.last_mut().unwrap() = map;
     }
     ((blocks, b.sources, b.tasks, b.cuts, b.block_starts, maps), b.tail)
+}
+
+/// Whether `c` is a CJK ideograph, Kana, Hangul, or Bopomofo character where UAX #14 allows a
+/// line break beside Latin/code runs (`ID` / `H2` / `H3` / `JL` / `JV` / `JT`).
+fn is_cjk_letter(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF
+        | 0x3005..=0x3007
+        | 0x3040..=0x309F
+        | 0x30A0..=0x30FF
+        | 0x3100..=0x312F
+        | 0x3130..=0x318F
+        | 0x31A0..=0x31BF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF
+        | 0xFF66..=0xFF9F
+        | 0x20000..=0x323AF
+    )
+}
+
+/// Japanese/CJK non-starter kana and marks (UAX #14 `CJ` / `NS`) that must not start a new line.
+fn is_cjk_non_starter(c: char) -> bool {
+    matches!(
+        c,
+        '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | 'ー' | '・' | '･'
+        | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ゕ' | 'ゖ'
+        | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ' | 'ヶ'
+        | 'ｧ' | 'ｨ' | 'ｩ' | 'ｪ' | 'ｫ' | 'ｯ' | 'ｬ' | 'ｭ' | 'ｮ' | 'ｰ'
+    )
+}
+
+/// CJK/fullwidth closing or separating punctuation (plus em-dash and ellipsis) that stays attached
+/// to what precedes it and allows a break after it before an inline code span.
+fn is_break_after_punct(c: char) -> bool {
+    matches!(
+        c,
+        '、' | '。' | '，' | '．' | '：' | '；' | '！' | '？'
+        | '）' | '］' | '｝'
+        | '」' | '』' | '】' | '》' | '〉' | '〕' | '〗' | '〙' | '〛' | '〞' | '〟'
+        | '・' | '･' | '｡' | '｣' | '､'
+        | '〜' | '～' | '／' | '｜'
+        | '—' | '…'
+    )
+}
+
+/// CJK/fullwidth opening punctuation that stays attached to what follows it and allows a break
+/// before it after an inline code span.
+fn is_cjk_open_punct(c: char) -> bool {
+    matches!(
+        c,
+        '（' | '［' | '｛'
+        | '「' | '『' | '【' | '《' | '〈' | '〔' | '〖' | '〘' | '〚' | '〝' | '｢'
+    )
+}
+
+fn is_open_or_prefix(c: char) -> bool {
+    matches!(c, '(' | '[' | '{' | '<' | '"' | '\'' | '“' | '‘' | '¡' | '¿') || is_cjk_open_punct(c)
+}
+
+/// Whether a zero-width break opportunity belongs before `OPEN` so `U+202F` (`GL`) does not glue
+/// a padded inline code span to `prev` where CSS `<code>` would allow a break.
+fn should_break_before_code(prev: char, code: &str) -> bool {
+    if prev.is_whitespace() || matches!(prev, '-' | '\u{2013}') {
+        return false;
+    }
+    if is_cjk_letter(prev) || is_break_after_punct(prev) {
+        return true;
+    }
+    !is_open_or_prefix(prev)
+        && code
+            .chars()
+            .next()
+            .is_some_and(|c| (is_cjk_letter(c) && !is_cjk_non_starter(c)) || is_cjk_open_punct(c))
+}
+
+/// Whether a zero-width break opportunity belongs after `CLOSE` so `U+202F` (`GL`) does not glue
+/// a padded inline code span to `next` where CSS `<code>` would allow a break.
+fn should_break_after_code(before_close: &str, next: char) -> bool {
+    if next.is_whitespace() {
+        return false;
+    }
+    if (is_cjk_letter(next) && !is_cjk_non_starter(next)) || is_cjk_open_punct(next) || next == '—' {
+        return true;
+    }
+    next.is_ascii_alphanumeric()
+        && before_close
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_cjk_letter(c) || is_break_after_punct(c))
 }
 
 /// Whether a fenced code block's source (from its opening fence) has its closing fence.

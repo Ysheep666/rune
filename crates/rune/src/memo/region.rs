@@ -20,6 +20,10 @@ const REGION: u64 = 0x7265_6769_6f6e_0001;
 /// A region must read the state it shows through `Tracked` values: anything else it reads (a
 /// plain field, a global, a `Cell`) can change without it noticing. Debug builds build every
 /// reused region again and print the first element that differs, naming the region.
+///
+/// An enclosing region rebuilds whenever a descendant region's reads change, visiting its direct
+/// children in linear time. For containers with thousands of rows, prefer
+/// [`El::virtual_rows`](crate::El::virtual_rows) with a `region` or `memo` per mounted row.
 #[inline]
 #[cfg_attr(debug_assertions, track_caller)]
 pub fn region(id: impl Into<String>, build: impl FnOnce() -> El) -> El {
@@ -90,7 +94,10 @@ pub fn region_warnings() -> Vec<String> {
 #[cfg(debug_assertions)]
 fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
     let path = format!("{parent}/{}", el.key.as_deref().unwrap_or("#"));
-    let text = el.text.as_ref().map(|t| format!("{:?} {:?} {}/{} {} spans", t.content, t.color, t.style.size, t.style.weight, t.spans.len()));
+    let text = el.text.as_ref().map(|t| {
+        let content = if t.redacted { "[redacted]" } else { t.content.as_str() };
+        format!("{content:?} {:?} {}/{} {} spans", t.color, t.style.size, t.style.weight, t.spans.len())
+    });
     out.push(format!("{path} {} {:?} {:?} {:?}", el.role_name(), el.style, el.vis, text));
     for child in el.all_children() {
         print_el(child, &path, out);

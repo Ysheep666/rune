@@ -5,7 +5,7 @@
 //!
 //! While it's open, handlers in the stage act on the stage's state: a fresh scene state, a
 //! story's own state, or the real state for a [`Playground::page`]. Its own controls act on
-//! [`Controls`], beside it, through [`crate::states::States`]. The real state keeps polling
+//! `Controls`, beside it, through `crate::states::States`. The real state keeps polling
 //! throughout and is back, untouched, after Back.
 
 use std::any::Any;
@@ -59,7 +59,16 @@ use tree::Row;
 
 /// A storybook for one window, given to [`App::playground`](crate::App::playground):
 ///
-/// ```ignore
+/// ```
+/// # use rune::{App, AppSpec, Cx, El, Play, Playground, Story, el};
+/// # struct State { devices: Vec<&'static str> }
+/// # struct Upload;
+/// # impl Upload { fn new() -> Self { Self } }
+/// # fn devices(_: &State, _: &mut Cx<State>) -> El { el() }
+/// # fn upload(_: &Upload, _: &mut Cx<Upload>) -> El { el() }
+/// # fn run(_: &mut Upload, _: &mut Play<'_, Upload>) {}
+/// # let spec = AppSpec::new("App", (640.0, 480.0), || State { devices: Vec::new() }, devices);
+/// # let _ =
 /// App::new(spec).playground(
 ///     Playground::<State>::new()
 ///         .page("Lists/Live devices", devices)
@@ -67,6 +76,7 @@ use tree::Row;
 ///         .story(Story::new("Progress/Upload", Upload::new, upload).trigger('r', "Run", run))
 ///         .sizes(&[("Compact", (360.0, 240.0)), ("Wide", (900.0, 600.0))]),
 /// )
+/// # ;
 /// ```
 ///
 /// Name the app's state, as `Playground::<State>::new()`, when a closure comes before anything
@@ -435,22 +445,22 @@ impl Tx {
     /// run that doesn't show it (a release build, `RUNE_PLAYGROUND=0`, a headless render
     /// without `--playground`), nothing happens.
     pub fn open_playground(&mut self) {
-        self.playground.push(Request::Open(None));
+        self.cold_mut().playground.push(Request::Open(None));
     }
 
     /// Back to the app from the playground, as its Back button does.
     pub fn close_playground(&mut self) {
-        self.playground.push(Request::Close);
+        self.cold_mut().playground.push(Request::Close);
     }
 
     /// Runs [`Playground::keep`] now, with the open scene's stage and the real state, as a
     /// switch would before the stage goes. The stage stays.
     pub fn keep_playground(&mut self) {
-        self.playground.push(Request::Keep);
+        self.cold_mut().playground.push(Request::Keep);
     }
 
     pub fn toggle_playground(&mut self) {
-        self.playground.push(Request::Toggle);
+        self.cold_mut().playground.push(Request::Toggle);
     }
 }
 

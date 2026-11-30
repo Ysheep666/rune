@@ -3,7 +3,8 @@
 //! shows its tooltip under the element; a press, scroll or key hides it until the pointer
 //! leaves the element, as does the pointer leaving. The tooltip draws over everything and
 //! follows its element while that moves under the pointer. A text's links can carry their own
-//! help (`Link::help`), hit-tested on their glyphs and shown under the link.
+//! help (`Link::help`), hit-tested on their glyphs and shown under the link, and so can its
+//! inline icons (`InlineIcon::help`), hit-tested on the icon's square and shown under it.
 //!
 //! A macOS window shows AppKit's own tooltips instead (`set_native_help`): the host registers
 //! [`Runtime::help_regions`] with its view and AppKit owns the delay, look and hiding, unless
@@ -33,12 +34,17 @@ pub(in crate::runtime) struct HelpState {
     regions: Vec<([f32; 4], String)>,
 }
 
-/// A help element, or one link of its text, by path.
+/// A help element, or one link or inline icon of its text, by path.
 #[derive(Clone, Debug, PartialEq)]
 struct Target {
     path: String,
+    /// A link's index, or from [`ICON_HELP`] on an inline icon's (its pill's index).
     link: Option<usize>,
 }
+
+/// A help hit's or target's `link` from here on names an inline icon of the text, by its
+/// pill's index, not one of its links.
+pub(in crate::runtime) const ICON_HELP: usize = 1 << 24;
 
 /// Where the tooltip is in its life. Times are clock seconds.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -175,15 +181,27 @@ fn suppress(tip: &mut Tip) -> Effects<Effect> {
     }
 }
 
-/// A tooltip as drawn: its text, the box it hangs from (window points, x0 y0 x1 y1), the side
-/// of that box it asks for (None: under it), and its opacity.
+/// A tooltip as drawn: its text, per-keycap icons, the box it hangs from (window points,
+/// x0 y0 x1 y1), the side of that box it asks for, and its opacity.
 #[derive(Clone, Debug)]
 struct Drawn {
     text: String,
+    icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     anchor: [f32; 4],
-    side: Option<crate::Side>,
+    side: crate::Side,
     alpha: f32,
     scale: f32,
+}
+
+/// One laid-out keycap in a tooltip row: either shaped text or a vector icon.
+enum TipCap {
+    Text(std::rc::Rc<parley::Layout<crate::text::Ink>>, f32),
+    Icon { icon: &'static crate::Icon, size: f32, width: f32 },
+}
+
+impl TipCap {
+    #[inline]
+    fn width(&self) -> f32 { match *self { TipCap::Text(_, w) | TipCap::Icon { width: w, .. } => w } }
 }
 
 /// One row of a tooltip as laid out: its words (when it has any) `tw` by `th` points, its
@@ -194,7 +212,7 @@ struct TipRow {
     tw: f32,
     th: f32,
     ch: f32,
-    caps: Vec<(std::rc::Rc<parley::Layout<crate::text::Ink>>, f32)>,
+    caps: Vec<TipCap>,
     keys_w: f32,
 }
 
@@ -297,19 +315,28 @@ impl RuntimeCore {
     /// During `build`: the line boxes of node `i`'s links that have help, for border box
     /// `rect` and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
     pub(in crate::runtime) fn push_link_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
-        let Some(t) = self.tree.nodes[i].text.as_ref() else { return };
-        if !t.cold.links.iter().any(|l| l.help.is_some()) { return; }
         let id = self.tree.nodes[i].id;
-        for (k, r) in self.link_boxes(i, rect) {
-            if self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.links.get(k)).is_none_or(|l| l.help.is_none()) { continue; }
+        for (k, r) in self.link_boxes_matching(i, rect, |l| l.help.is_some()) {
             let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
             self.hit.push_help_hit(id, c, seq, Some(k));
         }
     }
 
-    /// The help text of node `i`, or of its link `link`.
+    /// During `build`: the squares of node `i`'s inline icons that have help, for border box
+    /// `rect` and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
+    pub(in crate::runtime) fn push_icon_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
+        let id = self.tree.nodes[i].id;
+        for (k, r) in self.inline_icon_boxes(i, rect) {
+            if self.help_text(i, Some(ICON_HELP + k)).is_none() { continue; }
+            let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
+            self.hit.push_help_hit(id, c, seq, Some(ICON_HELP + k));
+        }
+    }
+
+    /// The help text of node `i`, or of its link or inline icon `link`.
     fn help_text(&self, i: usize, link: Option<usize>) -> Option<&String> {
         match link {
+            Some(k) if k >= ICON_HELP => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k - ICON_HELP)?.bare.as_deref()?.help.as_ref(),
             Some(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_ref(),
             None => self.tree.nodes[i].help.as_ref(),
         }
@@ -330,12 +357,6 @@ impl RuntimeCore {
         }
     }
 
-    /// The help element under (x, y): the topmost one, unless something interactive drawn over
-    /// it (not inside it) is there too.
-    fn help_at(&self, x: f32, y: f32) -> Option<(usize, Option<usize>)> {
-        self.help_under(x, y).filter(|u| u.2).map(|(h, link, _)| (h, link))
-    }
-
     /// The topmost help element under (x, y), and whether the pointer reaches it: not behind a
     /// modal, and nothing interactive drawn over it (not inside it) is there too.
     fn help_under(&self, x: f32, y: f32) -> Option<(usize, Option<usize>, bool)> {
@@ -349,13 +370,22 @@ impl RuntimeCore {
         Some((h, link, self.allowed(h) && !covered))
     }
 
-    /// Whether moving the pointer to (x, y) changes the help element under it, so a host that
-    /// skips frames for unchanged pixels still starts or ends a tooltip's wait.
-    pub(in crate::runtime) fn help_target_changes(&self, x: f32, y: f32) -> bool {
-        let target = self.pointer.help.state.target();
-        if self.pointer.native_help(self.commit.defaults.help.is_some()) || !self.hit.has_help_hits() && target.is_none() { return false; }
-        let at = self.help_at(x, y).map(|(i, k)| (self.tree.nodes[i].path.as_str(), k));
-        at != target.map(|t| (t.path.as_str(), t.link))
+    /// Whether the current pointer position changes what the tooltip machine sees, so a host
+    /// that skips frames for unchanged pixels still starts, hides or switches a tooltip.
+    pub(in crate::runtime) fn help_changes(&self) -> bool {
+        let tip = &self.pointer.help.state;
+        if self.pointer.native_help(self.commit.defaults.help.is_some())
+            || (!self.hit.has_help_hits() && tip.target().is_none())
+        {
+            return false;
+        }
+        match self.help_over().0 {
+            Over::Forced(at) => !matches!(tip, Tip::Open { target, .. } if *target == at),
+            Over::Focused(at) | Over::Help(at) => tip.target() != Some(&at),
+            Over::Covered(at) if tip.target() == Some(&at) => !matches!(tip, Tip::Suppressed { .. }),
+            Over::Away if matches!(tip, Tip::Suppressed { .. }) => false,
+            Over::Away | Over::Nothing | Over::Covered(_) => tip.target().is_some(),
+        }
     }
 
     /// What the pointer is over for the tooltip, and the node of a help element it reaches.
@@ -369,9 +399,12 @@ impl RuntimeCore {
         // With the pointer on no help element, the one the keyboard focused shows its own.
         if matches!(over, Over::Nothing | Over::Away) && self.help_look().on_focus && self.kbd.focus.keyboard()
             && let Some(i) = self.focused_index()
-            && self.tree.nodes[i].help.is_some() && self.allowed(i) && !self.subtree_exiting(i)
+            && self.allowed(i) && !self.subtree_exiting(i)
         {
-            return (Over::Focused(target(i, None)), Some(i));
+            let link = self.link_focus().filter(|&k| self.help_text(i, Some(k)).is_some());
+            if link.is_some() || self.tree.nodes[i].help.is_some() {
+                return (Over::Focused(target(i, link)), Some(i));
+            }
         }
         (over, under)
     }
@@ -457,8 +490,14 @@ impl RuntimeCore {
             let node = under.or_else(|| self.hover_live(&target.path));
             if let Some(i) = node && let Some(text) = self.help_text(i, link).cloned() {
                 let e = self.drawn_box(i);
-                let anchor = link.and_then(|k| self.link_boxes(i, e).into_iter().filter(|(j, _)| *j == k).map(|(_, r)| r)
-                    .reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
+                let anchor = link.and_then(|k| {
+                    let boxes = if k >= ICON_HELP {
+                        self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k - ICON_HELP).collect()
+                    } else {
+                        self.link_boxes_for(i, k, e)
+                    };
+                    boxes.into_iter().map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])
+                });
                 let box_rect = anchor.unwrap_or(e);
                 if box_rect[2] <= box_rect[0] && box_rect[3] <= box_rect[1] {
                     let path = self.tree.nodes[i].path.clone();
@@ -466,10 +505,18 @@ impl RuntimeCore {
                         eprintln!("rune: tooltip on {path:?} skipped because its anchor rect is empty (never drawn at origin)");
                     }
                 } else {
-                    let side = link.is_none().then(|| self.tree.nodes[i].cold.get().and_then(|c| c.help_side)).flatten();
+                    let side = link.is_none()
+                        .then(|| self.tree.nodes[i].cold.get().and_then(|c| c.help_side))
+                        .flatten()
+                        .unwrap_or_else(|| if self.tree.nodes[i].flow == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
-                    let d = Drawn { text, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
+                    let icons = if link.is_none() {
+                        self.tree.nodes[i].cold.get().map(|c| c.help_icons.clone()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
                     let [x, y, w, h] = self.draw_tooltip(&d);
                     self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));
                     self.pointer.help.drawn = Some(d);
@@ -496,17 +543,27 @@ impl RuntimeCore {
         let wrap = look.max_w.unwrap_or(vw - 2.0 * margin - 2.0 * pad_x).max(1.0);
         // Each row (`El::help_row`) is its words, then its keycaps.
         let mut rows = Vec::new();
+        let mut key_idx: u32 = 0;
         for row in d.text.split(crate::el::HELP_ROW) {
             let mut parts = row.split(crate::el::HELP_KEY);
             let words = parts.next().unwrap_or_default();
             let caps: Vec<_> = parts.map(|k| {
-                let k = if key.upper { k.to_uppercase() } else { k.to_owned() };
-                let l = self.text.layout_rich(&k, &[], key.font, s, None);
-                let w = ((l.full_width() / s).ceil() + 2.0 * key.pad_x).max(key.height);
-                (l, w)
+                let explicit = d.icons.iter().find(|&&(idx, _)| idx == key_idx).map(|&(_, ic)| ic);
+                key_idx += 1;
+                let resolved = explicit.or_else(|| key.icon.and_then(|f| f.call(k)).map(|icon| crate::el::HelpKeyIcon { icon, size: None }));
+                if let Some(ic) = resolved {
+                    let size = ic.size.or(key.icon_size).unwrap_or_else(|| key.font.size.min(key.height));
+                    let width = size.ceil().max(key.height);
+                    TipCap::Icon { icon: ic.icon, size, width }
+                } else {
+                    let label = if key.upper { k.to_uppercase() } else { k.to_owned() };
+                    let l = self.text.layout_rich(&label, &[], key.font, s, None);
+                    let w = ((l.full_width() / s).ceil() + 2.0 * key.pad_x).max(key.height);
+                    TipCap::Text(l, w)
+                }
             }).collect();
             let keys_w = if caps.is_empty() { 0.0 } else {
-                caps.iter().map(|(_, w)| w).sum::<f32>() + key.gap * (caps.len() - 1) as f32 + if words.is_empty() { 0.0 } else { key.lead }
+                caps.iter().map(TipCap::width).sum::<f32>() + key.gap * (caps.len() - 1) as f32 + if words.is_empty() { 0.0 } else { key.lead }
             };
             let layout = self.text.layout_rich(words, &[], look.font, s, Some((wrap - keys_w).max(1.0) * s));
             let (tw, th) = if words.is_empty() { (0.0, 0.0) } else { ((layout.full_width() / s).ceil(), (layout.height() / s).ceil()) };
@@ -516,25 +573,42 @@ impl RuntimeCore {
         let gaps = look.row_gap * rows.len().saturating_sub(1) as f32;
         let w = rows.iter().map(|r| r.tw + r.keys_w).fold(0.0, f32::max) + 2.0 * pad_x;
         let h = rows.iter().map(|r| r.ch).sum::<f32>() + gaps + 2.0 * pad_y;
-        let [below, over] = look.gap;
-        let (x, y) = match d.side {
+        let [below, over] = [look.gap[0] + look.arrow, look.gap[1] + look.arrow];
+        // On a line (`HelpLook::sit_on_line`), how far under its place the tooltip sits: the
+        // line's baseline less its first row's, where the row centres its words beside keycaps.
+        let drop = look.line.and_then(|strut| {
+            let first = rows.first().filter(|r| r.words)?;
+            let line = self.text.layout_rich(" ", &[], strut, s, None).lines().next()?.metrics().baseline;
+            let words = first.layout.lines().next()?.metrics().baseline;
+            let base = pad_y * s + ((first.ch - first.th) * 0.5 * s).round() + words;
+            Some(((line - base) / s).max(0.0))
+        }).unwrap_or(0.0);
+        let (x, y, placed) = match d.side {
             // Beside it, centred down it: right of it unless only the left has room, and the
             // other way round (`placement="right"` / `"left"`).
-            Some(side @ (crate::Side::Left | crate::Side::Right)) => {
+            side @ (crate::Side::Left | crate::Side::Right) => {
                 let (left, right) = (e[0] - over - w, e[2] + over);
                 let (fits_left, fits_right) = (left >= margin, right + w <= vw - margin);
                 let on_left = if side == crate::Side::Left { fits_left || !fits_right } else { fits_left && !fits_right };
-                let x = if on_left { left } else { right };
-                (x, (e[1] + e[3] - h) * 0.5)
+                let (x, placed) = if on_left { (left, crate::Side::Left) } else { (right, crate::Side::Right) };
+                (x, (e[1] + e[3] - h) * 0.5, placed)
             }
             side => {
-                let mut y = e[3] + below;
-                if side == Some(crate::Side::Top) && e[1] - over - h >= margin {
-                    y = e[1] - over - h;
-                } else if y + h > vh - margin && e[1] - below - h >= margin {
-                    y = e[1] - below - h;
-                }
-                ((e[0] + e[2] - w) * 0.5, y)
+                let below_y = e[3] + below + drop;
+                let above_over = e[1] - over - h;
+                let above_below = e[1] - below - h;
+                let (y, placed) = if side == crate::Side::Top {
+                    if above_over >= margin || below_y + h > vh - margin {
+                        (above_over, crate::Side::Top)
+                    } else {
+                        (below_y, crate::Side::Bottom)
+                    }
+                } else if below_y + h > vh - margin && above_below >= margin {
+                    (above_below, crate::Side::Top)
+                } else {
+                    (below_y, crate::Side::Bottom)
+                };
+                ((e[0] + e[2] - w) * 0.5, y, placed)
             }
         };
         let x = x.clamp(margin, (vw - w - margin).max(margin));
@@ -562,16 +636,66 @@ impl RuntimeCore {
             super::shadow_paint::push_shadow(&mut self.instances, sh, sh.color, &cast);
         }
         let (ring_w, ring) = look.ring.map_or((0.0, Color::TRANSPARENT), |(rw, c)| ((rw * s).max(1.0), c));
+        let fill = premul(look.fill, alpha, srgb);
         self.instances.push(Instance {
             rect: r,
             radii,
-            fill: premul(look.fill, alpha, srgb),
+            fill,
             border: premul(ring, alpha, srgb),
             params: [ring_w, KIND_RECT, 0.0, 1.0],
             uv: [0.0; 4],
             clip: NO_CLIP,
             fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
         });
+        if look.arrow > 0.0 {
+            let cr = (look.radius * s).min(full[2] * 0.5).min(full[3] * 0.5);
+            let tri = match placed {
+                crate::Side::Top | crate::Side::Bottom => {
+                    let (lo, hi) = (full[0] + cr, full[0] + full[2] - cr);
+                    let hb = (look.arrow * s).min((hi - lo).max(0.0) * 0.5);
+                    (hb > 0.0).then(|| {
+                        let (cmin, cmax) = (lo + hb, hi - hb);
+                        let cx = if cmin >= cmax { (lo + hi) * 0.5 } else { ((e[0] + e[2]) * 0.5 * s).clamp(cmin, cmax) };
+                        let (base_y, tip_y) = if placed == crate::Side::Top {
+                            (full[1] + full[3], full[1] + full[3] + hb)
+                        } else {
+                            (full[1], full[1] - hb)
+                        };
+                        ([cx - hb, base_y], [cx + hb, base_y], [cx, tip_y])
+                    })
+                }
+                crate::Side::Left | crate::Side::Right => {
+                    let (lo, hi) = (full[1] + cr, full[1] + full[3] - cr);
+                    let hb = (look.arrow * s).min((hi - lo).max(0.0) * 0.5);
+                    (hb > 0.0).then(|| {
+                        let (cmin, cmax) = (lo + hb, hi - hb);
+                        let cy = if cmin >= cmax { (lo + hi) * 0.5 } else { ((e[1] + e[3]) * 0.5 * s).clamp(cmin, cmax) };
+                        let (base_x, tip_x) = if placed == crate::Side::Left {
+                            (full[0] + full[2], full[0] + full[2] + hb)
+                        } else {
+                            (full[0], full[0] - hb)
+                        };
+                        ([base_x, cy - hb], [base_x, cy + hb], [tip_x, cy])
+                    })
+                }
+            };
+            if let Some((a, b, c)) = tri {
+                let (a, b, c) = (at_k(a), at_k(b), at_k(c));
+                let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
+                let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
+                self.instances.push(Instance {
+                    rect: [x0, y0, x1 - x0, y1 - y0],
+                    radii: [a[0], a[1], b[0], b[1]],
+                    fill,
+                    border: [0.0; 4],
+                    // Base edge a->b meets the tooltip card hard; slanted legs b->c and c->a are antialiased.
+                    params: [6.0, KIND_TRIANGLE, 0.0, 1.0],
+                    uv: [c[0], c[1], 0.0, 0.0],
+                    clip: NO_CLIP,
+                    fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
+                });
+            }
+        }
         let mut top = full[1] + pad_y * s;
         // In a right-to-left app a row reads from the right: its words, then its keycaps to their
         // left, as the mirrored tooltip of a browser in Arabic or Hebrew does.
@@ -587,7 +711,8 @@ impl RuntimeCore {
             }
             // Right to left, the keycaps end the lead short of the words (`keys_w` holds it).
             if rtl { at = words_at - row.keys_w * s; }
-            for (l, cw) in &row.caps {
+            for cap_item in &row.caps {
+                let cw = cap_item.width();
                 let cap = [at, top + ((row.ch - key.height) * 0.5 * s).round(), cw * s, key.height * s].map(|v| v.round());
                 self.instances.push(Instance {
                     rect: rect_k(cap),
@@ -599,9 +724,20 @@ impl RuntimeCore {
                     clip: NO_CLIP,
                     fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
                 });
-                let lw = l.full_width();
-                let origin = [cap[0] + ((cap[2] - lw) * 0.5).round(), cap[1] + ((cap[3] - l.height()) * 0.5).round()];
-                self.draw_tip_text(l, at_k(origin), k, key.ink, alpha);
+                match cap_item {
+                    TipCap::Text(l, _) => {
+                        let lw = l.full_width();
+                        let origin = [cap[0] + ((cap[2] - lw) * 0.5).round(), cap[1] + ((cap[3] - l.height()) * 0.5).round()];
+                        self.draw_tip_text(l, at_k(origin), k, key.ink, alpha);
+                    }
+                    TipCap::Icon { icon, size, .. } => {
+                        let exact = *size * s;
+                        if exact > 1e-4 {
+                            let origin = [cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()];
+                            self.draw_tip_icon(icon, exact, at_k(origin), k, key.ink, alpha);
+                        }
+                    }
+                }
                 at += (cw + key.gap) * s;
             }
             top += (row.ch + look.row_gap) * s;
@@ -620,8 +756,41 @@ impl RuntimeCore {
             self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, premul(ink, alpha, srgb), NO_CLIP, [0.0; 4]));
         }
     }
+
+    /// Draws an icon keycap's vector icon `exact` device pixels across with its top left at
+    /// `pos`, scaled by `k` and at `alpha`.
+    fn draw_tip_icon(&mut self, icon: &'static crate::Icon, exact: f32, pos: [f32; 2], k: f32, ink: Color, alpha: f32) {
+        let srgb = self.paint.srgb_blend;
+        if self.text.icon_kind(icon) == crate::text::IconKind::Color {
+            let px = exact.round().max(1.0) as u32;
+            let drawn = exact * k;
+            if let Some(pixels) = self.text.color_icon(icon, px, ink, false)
+                && let Some(image) = self.images.place(pixels, [drawn, drawn])
+            {
+                self.instances.push(Instance {
+                    rect: [pos[0], pos[1], drawn, drawn],
+                    radii: [0.0; 4],
+                    fill: [0.0, 0.0, 0.0, premul(ink, alpha, srgb)[3]],
+                    border: [0.0; 4],
+                    params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
+                    uv: image.rect.map(|v| v as f32),
+                    clip: NO_CLIP,
+                    fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
+                });
+            }
+            return;
+        }
+        let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
+        if let Some(q) = self.text.icon_quad_sized(icon, (canvas, exact), pos, crate::text::Facing::Upright) {
+            self.instances.push(icon_inst(&q, pos, canvas as f32 * k, 0.0, premul(ink, alpha, srgb), NO_CLIP, [0.0; 4]));
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "help_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "help_keys_tests.rs"]
+mod key_tests;

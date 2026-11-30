@@ -78,11 +78,15 @@ impl state::PaintState {
             for f in &row.fills {
                 let fx0 = px(origin_pt[0] + f32::from(f.start) * cw);
                 let fx1 = px(origin_pt[0] + f32::from(f.end) * cw);
+                if !(fx1 > fx0 && y1 > y0) {
+                    continue;
+                }
                 let b = edge([fx0, y0, fx1, y1]);
+                let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
                 let fill = premul(f.color, o, srgb);
-                if fill[3] > 0.0005 {
+                if bw > 0.0 && bh > 0.0 && fill[3] > 0.0005 {
                     instances.push(Instance {
-                        rect: [b[0], b[1], b[2] - b[0], b[3] - b[1]],
+                        rect: [b[0], b[1], bw, bh],
                         radii: [0.0; 4],
                         fill,
                         border: [0.0; 4],
@@ -123,7 +127,8 @@ impl state::PaintState {
             // The vector layer over the text, from its box's origin rounded to the device grid.
             if let Some(shape) = &row.over {
                 let at = [round(x0) + shift[0], round(y0) + shift[1]];
-                push_shape(instances, shape, at, [s, s], s, o, srgb, clip, fade);
+                let rect_snap = paint::shape::RectSnap::Window { origin_pt: None, s, rigid: [0.0; 2] };
+                push_shape(instances, shape, at, [s, s], s, rect_snap, o, srgb, clip, fade);
             }
             *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow {
                 key: key(text.emit_key()),

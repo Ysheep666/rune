@@ -37,7 +37,9 @@ impl RuntimeCore {
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return };
         let Some(st) = self.scroll.scrolls.get_mut(&nodes[s].id) else { return };
         let cut = f64::from(cut);
+        let before = st.offset;
         st.offset = (st.offset - cut).max(0.0);
+        if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
         st.max = (st.max - cut).max(0.0);
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::ShrunkEnd(to), .. } = &mut st.mode { *to = (*to - cut).max(0.0); }
     }
@@ -110,6 +112,7 @@ impl RuntimeCore {
                 was,
                 virtual_row: None,
                 hold: None,
+                fallbacks: Vec::new(),
             })));
         }
         // How far below the viewport's top the fold's top showed: its header rises that far.
@@ -138,7 +141,7 @@ impl RuntimeCore {
         st.max = st.max.max(st.offset);
         let Some(&ri) = self.tree.node_index.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
-            if self.tree.nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i <= ri) { k.was -= r; }
+            if self.tree.find_path(&k.path, |_| true).is_some_and(|i| i <= ri) { k.was -= r; }
         }
     }
 }

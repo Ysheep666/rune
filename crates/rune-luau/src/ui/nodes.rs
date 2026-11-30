@@ -111,11 +111,7 @@ unsafe extern "C-unwind" fn ui_text(state: *mut ffi::lua_State) -> c_int {
             (ffi::LUA_TNIL, _) => (Layers::NONE, 3),
             _ => (Layers::NONE, 2),
         };
-        let content = match words(state, values) {
-            Ok(content) => content,
-            Err(message) => return guard(state, || Err(message)),
-        };
-        guard(state, move || build(state, Base::Text(content), layers, 0))
+        guard(state, || build(state, Base::Text(words(state, values)?), layers, 0))
     }
 }
 
@@ -143,16 +139,16 @@ unsafe fn words(state: *mut ffi::lua_State, values: c_int) -> Result<String, Str
             rest = after;
             continue;
         }
-        let n: c_int = after[..digits].parse().unwrap_or(0);
-        let at = values + n - 1;
-        if n < 1 || at > last {
-            return Err(format!("ui.text: {{{n}}} has no value"));
-        }
+        let written = &after[..digits];
+        let at = written.parse::<c_int>().ok().and_then(|n| n.checked_sub(1)).filter(|k| *k >= 0).and_then(|k| values.checked_add(k));
+        let Some(at) = at.filter(|at| *at <= last) else {
+            return Err(format!("ui.text: {{{written}}} has no value"));
+        };
         // SAFETY: `at` is one of this C function's arguments.
         match unsafe { props::read(state, at) } {
             Value::Str(s) => out.push_str(s),
             Value::Num(n) => props::push_num(&mut out, n),
-            other => return Err(format!("ui.text: {{{n}}} must be a string or a number, got {}", props::name(other))),
+            other => return Err(format!("ui.text: {{{written}}} must be a string or a number, got {}", props::name(other))),
         }
         rest = &after[digits + 1..];
     }
@@ -225,7 +221,7 @@ unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children
                 let colors = env.recording.take();
                 let mut press = decoded?;
                 // The template is the node without children, words or handlers, finished and not.
-                if let (Some(key), Some(colors), None, None, false) = (template, colors, &press, p.on_hover.as_ref().or(p.on_middle_press.as_ref()), p.uncacheable) {
+                if let (Some(key), Some(colors), None, None, false) = (template, colors, &press, p.on_hover.as_ref().or(p.on_middle_press.as_ref()).or(p.on_scroll.as_ref()), p.uncacheable) {
                     let mut under = arena.get_mut(slot).clone();
                     if is_text {
                         under.set_content(String::new());
@@ -290,8 +286,13 @@ unsafe fn decode_props(state: *mut ffi::lua_State, props: c_int, env: &Env, is_t
                         Value::Nil => {}
                         other => return Err(format!("onMiddlePress must be a function, got {}", props::name(other))),
                     },
+                    Ok(Atom::OnScroll) => match v {
+                        Value::Func => p.on_scroll = Some(env.reference(state, -1)),
+                        Value::Nil => {}
+                        other => return Err(format!("onScroll must be a function, got {}", props::name(other))),
+                    },
                     Ok(atom) => p.decode_at(el, state, atom, -1, env, is_text)?,
-                    Err(name) => env.warn_once(format!("unknown prop {name}")),
+                    Err(name) => super::unknown_prop(env, None, name)?,
                 }
                 ffi::lua_settop(state, -3);
             }

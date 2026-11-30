@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{Imported, Prepared, SurfaceRenderer, TimingPool};
+use super::{Prepared, SurfaceRenderer, TimingPool};
 use bytemuck::{Pod, Zeroable};
 use rune_core::Blend;
 use wgpu::util::DeviceExt;
@@ -13,7 +13,7 @@ struct Uniforms {
     radii: [f32; 4],
     clip: [f32; 4],
     fade: [u32; 4],
-    // format (0 BGRA, 1 video NV12, 2 full NV12), matrix (0 601, 1 709), transfer, alpha
+    // format (0 BGRA, 1 video NV12, 2 full NV12), matrix (0 601, 1 709), transfer (0 sRGB->lin, 1 BT.709->lin, 2 sRGB pass-through, 3 BT.709->sRGB), alpha
     color: [f32; 4],
     // Exact mapping flag, source dimensions, horizontal mirror flag.
     sampling: [f32; 4],
@@ -34,16 +34,72 @@ const _: () = {
     assert!(std::mem::offset_of!(Uniforms, orient) == 128);
 };
 
+pub(super) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniforms>();
+
+/// Tracks the uniform bytes last uploaded to `Prepared::uniform` alongside the
+/// `Staging::lost()` counter at upload time so identical frames skip redundant GPU writes
+/// while staying coherent with `SurfaceRenderer::target` viewport updates and dropped staging
+/// encoders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UniformCache {
+    bytes: Option<[u8; UNIFORM_BYTES]>,
+    staging_lost: u64,
+}
+
+impl UniformCache {
+    pub(super) const fn initialized(bytes: [u8; UNIFORM_BYTES], staging_lost: u64) -> Self {
+        Self { bytes: Some(bytes), staging_lost }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.bytes = None;
+    }
+
+    /// Returns `true` when `next` must be written to the GPU uniform buffer.
+    pub(super) fn update_full(&mut self, next: [u8; UNIFORM_BYTES], staging_lost: u64) -> bool {
+        if self.bytes.as_ref() == Some(&next) && self.staging_lost == staging_lost {
+            return false;
+        }
+        self.bytes = Some(next);
+        self.staging_lost = staging_lost;
+        true
+    }
+
+    /// Updates the leading 16-byte `viewport` slice written by `SurfaceRenderer::target`,
+    /// returning `true` when those bytes must be uploaded. When `staging_lost` grew since the
+    /// last full upload, keeps the prior `staging_lost` so the next `update_full` still resends
+    /// bytes `16..UNIFORM_BYTES`.
+    pub(super) fn update_viewport(&mut self, viewport: [u8; 16], staging_lost: u64) -> bool {
+        let Some(bytes) = &mut self.bytes else {
+            return true;
+        };
+        if self.staging_lost == staging_lost && bytes[..16] == viewport {
+            return false;
+        }
+        bytes[..16].copy_from_slice(&viewport);
+        true
+    }
+}
+
 /// Bind groups a draw keeps for textures it may show again (a video decoder's ring).
 const KEPT_BINDS: usize = 8;
 
-impl SurfaceRenderer {
-    fn write(&self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[u8]) {
-        match &self.staging {
-            Some(s) => s.write_buffer(buffer, 0, data),
-            None => queue.write_buffer(buffer, 0, data),
-        }
+fn write_uniform(
+    staging: Option<&rune_staging::Staging>,
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    data: &[u8],
+    #[cfg(test)] writes: &std::sync::atomic::AtomicUsize,
+) {
+    #[cfg(test)]
+    writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match staging {
+        Some(s) => s.write_buffer(buffer, 0, data),
+        None => queue.write_buffer(buffer, 0, data),
     }
+}
+
+impl SurfaceRenderer {
 
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: &[SurfaceDraw], viewport: (u32, u32)) {
         *self.queries_used.get_mut() = false;
@@ -54,33 +110,22 @@ impl SurfaceRenderer {
         if draws.iter().any(|d| d.surface.observed()) {
             self.queries = self.timing_pool.as_ref().and_then(TimingPool::take);
         }
-        self.cache.retain(|key, _| draws.iter().any(|d| d.surface.key() == *key));
+        self.importer.prepare_retain(draws);
         // Keep uniforms/bindings on unchanged frames. The source is latched here, after scene build.
+        let staging_lost = self.staging.as_ref().map_or(0, rune_staging::Staging::lost);
         let mut count = 0;
         for d in draws {
             let Some((frame, mirrored)) = d.surface.latest_mirrored() else {
-                self.cache.remove(&d.surface.key());
+                self.importer.remove_for_draw(d.surface.key());
                 continue;
             };
             if d.rect[2] <= 0.0 || d.rect[3] <= 0.0 {
                 continue;
             }
             let key = d.surface.key();
-            let changed = self.cache.get(&key).is_none_or(|v| !Arc::ptr_eq(&v.frame, &frame));
-            if changed {
-                match self.import(device, queue, frame) {
-                    Ok(imported) => {
-                        self.cache.insert(key, Arc::new(imported));
-                        d.surface.0.lock().unwrap().error = None;
-                    }
-                    Err(e) => {
-                        d.surface.0.lock().unwrap().error = Some(e);
-                        self.cache.remove(&key);
-                        continue;
-                    }
-                }
-            }
-            let imported = self.cache[&key].clone();
+            let Ok(imported) = self.importer.import_for_draw(queue, &d.surface, frame) else {
+                continue;
+            };
             let f = &imported.frame;
             let upright = f.orient.upright(f.size);
             let image = super::super::place::image_rect(d.rect, upright, d.fit, d.surface.place());
@@ -102,28 +147,57 @@ impl SurfaceRenderer {
                         Format::Nv12Full => 2.0,
                     },
                     if f.color.matrix == Matrix::Bt709 { 1.0 } else { 0.0 },
-                    if self.srgb_blend { 2.0 } else if f.color.transfer == Transfer::Srgb { 0.0 } else { 1.0 },
+                    match (self.srgb_blend, f.color.transfer) {
+                        (false, Transfer::Srgb) => 0.0,
+                        (false, Transfer::Bt709) => 1.0,
+                        (true, Transfer::Srgb) => 2.0,
+                        (true, Transfer::Bt709) => 3.0,
+                    },
                     d.opacity,
                 ],
                 sampling: [if exact { 1.0 } else { 0.0 }, f.size[0] as f32, f.size[1] as f32, if mirrored { 1.0 } else { 0.0 }],
                 orient: f.orient.0.map(f32::from),
             };
+            let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u);
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
             // when the picture is in textures it bound before.
             if let Some(p) = self.draws.get_mut(count).filter(|p| p.surface.key() == d.surface.key() || Arc::ptr_eq(&p.imported, &imported)) {
                 *p.drawn.get_mut() = false;
-                match &self.staging {
-                    Some(s) => s.write_buffer(&p.uniform, 0, bytemuck::bytes_of(&u)),
-                    None => queue.write_buffer(&p.uniform, 0, bytemuck::bytes_of(&u)),
+                if p.uniform_cache
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_full(uniform_bytes, staging_lost)
+                {
+                    write_uniform(
+                        self.staging.as_ref(),
+                        queue,
+                        &p.uniform,
+                        &uniform_bytes,
+                        #[cfg(test)]
+                        &self.uniform_writes,
+                    );
                 }
                 if !Arc::ptr_eq(&p.imported, &imported) && p.imported.textures != imported.textures {
-                    let old = std::mem::replace(&mut p.bind, match p.binds.iter().position(|(t, _)| *t == imported.textures) {
-                        Some(i) => p.binds.remove(i).1,
-                        None => bind_group(device, &self.layout, &self.sampler, &p.uniform, &imported.textures),
-                    });
-                    p.binds.push((p.imported.textures.clone(), old));
-                    if p.binds.len() > KEPT_BINDS {
-                        p.binds.remove(0);
+                    let same_stream = p.imported.frame.size == imported.frame.size
+                        && p.imported.frame.format == imported.frame.format
+                        && std::mem::discriminant(&p.imported.frame.source) == std::mem::discriminant(&imported.frame.source);
+                    if !same_stream {
+                        p.binds.clear();
+                    }
+                    let next_bind = if same_stream && imported.reusable {
+                        match p.binds.iter().position(|(t, _)| *t == imported.textures) {
+                            Some(i) => p.binds.remove(i).1,
+                            None => bind_group(device, &self.layout, &self.sampler, &p.uniform, &imported.textures),
+                        }
+                    } else {
+                        bind_group(device, &self.layout, &self.sampler, &p.uniform, &imported.textures)
+                    };
+                    let old = std::mem::replace(&mut p.bind, next_bind);
+                    if same_stream && p.imported.reusable {
+                        p.binds.push((p.imported.textures.clone(), old));
+                        if p.binds.len() > KEPT_BINDS {
+                            p.binds.remove(0);
+                        }
                     }
                 }
                 p.imported = imported;
@@ -132,7 +206,7 @@ impl SurfaceRenderer {
             } else {
                 let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("video node"),
-                    contents: bytemuck::bytes_of(&u),
+                    contents: &uniform_bytes,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
                 let bind = bind_group(device, &self.layout, &self.sampler, &uniform, &imported.textures);
@@ -141,6 +215,7 @@ impl SurfaceRenderer {
                     before: d.before_instance,
                     bind,
                     uniform,
+                    uniform_cache: std::sync::Mutex::new(UniformCache::initialized(uniform_bytes, staging_lost)),
                     imported,
                     surface: d.surface.clone(),
                     binds: Vec::new(),
@@ -159,73 +234,14 @@ impl SurfaceRenderer {
             count += 1;
         }
         self.draws.truncate(count);
-        #[cfg(target_os = "windows")]
-        if let Some(shared) = &mut self.shared {
-            shared.forget_gone();
+        #[cfg(not(target_arch = "wasm32"))]
+        for (key, err) in self.importer.finish_prepare(Some(queue), Some(&self.completion)) {
+            if let Some(d) = draws.iter().find(|d| d.surface.key() == key) {
+                d.surface.set_error(Some(err));
+            }
+            self.importer.remove_for_draw(key);
+            self.draws.retain(|p| p.surface.key() != key);
         }
-        #[cfg(target_os = "linux")]
-        if let Some(dmabuf) = &mut self.dmabuf {
-            dmabuf.forget_gone();
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(i) = &self.importer {
-            i.flush();
-        }
-    }
-
-    fn import(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: Arc<Frame>) -> Result<Imported, String> {
-        let textures = match &frame.source {
-            // Checks the size itself, so every failure reaches the producer.
-            #[cfg(target_os = "linux")]
-            Source::Dmabuf(d) => linux::import(&mut self.dmabuf, device, queue, d)?,
-            _ if frame.size.iter().any(|v| *v > device.limits().max_texture_dimension_2d) => {
-                return Err("video dimensions exceed this GPU device's texture limit".into());
-            }
-            Source::Bytes(b) => {
-                let a = upload(
-                    device,
-                    queue,
-                    b.width,
-                    b.height,
-                    if b.format == Format::Bgra {
-                        wgpu::TextureFormat::Bgra8Unorm
-                    } else {
-                        wgpu::TextureFormat::R8Unorm
-                    },
-                    &b.planes[0],
-                );
-                let b = if b.format == Format::Bgra {
-                    a.clone()
-                } else {
-                    upload(device, queue, b.width / 2, b.height / 2, wgpu::TextureFormat::Rg8Unorm, &b.planes[1])
-                };
-                [a, b]
-            }
-            #[cfg(target_os = "macos")]
-            Source::PixelBuffer(b) => {
-                if self.importer.is_none() {
-                    self.importer = Some(macos::Importer::new(device)?);
-                }
-                objc2::rc::autoreleasepool(|_| {
-                    self.importer.as_ref().unwrap().import(b, frame.format, frame.size)
-                })?
-            }
-            #[cfg(target_os = "windows")]
-            Source::Shared(t) => {
-                if self.shared.is_none() {
-                    self.shared = Some(windows::Importer::new(device)?);
-                }
-                self.shared.as_mut().unwrap().import(queue, t)?
-            }
-            #[cfg(target_os = "windows")]
-            Source::Decoded(planes, value) => {
-                if self.shared.is_none() {
-                    self.shared = Some(windows::Importer::new(device)?);
-                }
-                self.shared.as_mut().unwrap().import_decoded(queue, planes, *value)?
-            }
-        };
-        Ok(Imported { frame, textures })
     }
 
     pub fn len(&self) -> usize {
@@ -236,7 +252,7 @@ impl SurfaceRenderer {
     }
     #[doc(hidden)]
     pub fn draws_nothing(&self) -> bool {
-        self.draws.is_empty()
+        self.draws.is_empty() && !self.importer.has_pending_submit()
     }
 
     /// Include this in the containing render pass for hardware GPU timing.
@@ -292,7 +308,23 @@ impl SurfaceRenderer {
     /// Reproject one draw into a bounded layer without moving its screen-space clip or UVs.
     #[doc(hidden)]
     pub fn target(&self, queue: &wgpu::Queue, index: usize, bounds: [f32; 4]) {
-        self.write(queue, &self.draws[index].uniform, bytemuck::cast_slice(&[bounds[2], bounds[3], bounds[0], bounds[1]]));
+        let viewport: [u8; 16] = bytemuck::cast([bounds[2], bounds[3], bounds[0], bounds[1]]);
+        let staging_lost = self.staging.as_ref().map_or(0, rune_staging::Staging::lost);
+        let p = &self.draws[index];
+        if p.uniform_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_viewport(viewport, staging_lost)
+        {
+            write_uniform(
+                self.staging.as_ref(),
+                queue,
+                &p.uniform,
+                &viewport,
+                #[cfg(test)]
+                &self.uniform_writes,
+            );
+        }
     }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, index: usize) {
         self.draw_format(pass, index, self.format);
@@ -317,12 +349,14 @@ impl SurfaceRenderer {
     #[cfg(target_arch = "wasm32")]
     pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
         assert!(self.draws.is_empty(), "native video surfaces are unsupported on web");
+        self.importer.advance_gen();
         queue.submit([encoder.finish()])
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
         let submitted_at = rune_core::time::now();
+        let direct = self.importer.take_pending_submit();
         let frames: Vec<_> = self
             .draws
             .iter()
@@ -342,8 +376,17 @@ impl SurfaceRenderer {
             })
             .collect();
         if frames.is_empty() {
-            return queue.submit([encoder.finish()]);
+            return self.importer.submit_in_flight(queue, encoder, direct, Some(&self.completion));
         }
+        #[cfg(target_os = "windows")]
+        let direct_decoded: Vec<(Arc<windows::DecodedPlanes>, u64)> = direct
+            .iter()
+            .filter(|imp| !frames.iter().any(|(_, drawn, _)| Arc::ptr_eq(&drawn.frame, &imp.frame)))
+            .filter_map(|imp| match &imp.frame.source {
+                Source::Decoded(planes, value) => Some((planes.clone(), *value)),
+                _ => None,
+            })
+            .collect();
         // Notify before installing the GPU handler: completion may race queue.submit returning.
         for (surface, _, t) in &frames {
             surface.report(t.clone());
@@ -351,27 +394,16 @@ impl SurfaceRenderer {
         // A caller may use Renderer::draw_timed with its own query set. Never resolve our
         // unwritten counters in that case; CPU submission/completion notifications still work.
         if let Some(queries) =
-            self.queries.as_ref().filter(|_| self.queries_used.load(std::sync::atomic::Ordering::Relaxed))
+            self.queries.as_ref().filter(|_| self.queries_used.swap(false, std::sync::atomic::Ordering::AcqRel))
         {
-            let resolve = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("video timestamps"),
-                size: 16,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("video timestamp readback"),
-                size: 16,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
             let seconds_per_tick = queue.get_timestamp_period() as f64 * 1e-9;
             let queries = queries.clone();
             let device = self.device.clone();
             // Weak: the queue keeps this closure until it runs, and a queue held by it would keep
             // the queue (and the closure) alive for good if its device is lost first.
             let queue = Arc::downgrade(self.timing_queue.get_or_init(|| Arc::new(queue.clone())));
-            let completion = self.completion.clone();
+            let completion = self.completion.waker();
+            let resolves = self.resolves.clone();
             // Metal counter resolves can race the render pass's final fragment sample when
             // encoded into the same command buffer. Resolve after its completion fence; this
             // is timestamp metadata only, never a readback or wait on the video pixel path.
@@ -379,30 +411,40 @@ impl SurfaceRenderer {
                 let completed_at = rune_core::time::now();
                 // The renderer is gone (its device lost and replaced, or the app closing): nothing
                 // resolves the times.
-                let Some(queue) = queue.upgrade() else {
+                if queue.strong_count() == 0 {
+                    drop(direct);
                     for (s, _, mut t) in frames {
                         t.completed_at = Some(completed_at);
                         s.report(t);
                     }
                     return;
-                };
+                }
+                let buffers = queries.pool.acquire_buffers(&device, super::TIMESTAMP_BYTES);
                 let mut timestamps = device.create_command_encoder(&Default::default());
-                timestamps.resolve_query_set(&queries.pool.queries, queries.start..queries.start + 2, &resolve, 0);
-                timestamps.copy_buffer_to_buffer(&resolve, 0, &readback, 0, 16);
-                let result = readback.clone();
+                timestamps.resolve_query_set(&queries.pool.queries, queries.start..queries.start + 2, &buffers.resolve, 0);
+                timestamps.copy_buffer_to_buffer(&buffers.resolve, 0, &buffers.readback, 0, super::TIMESTAMP_BYTES);
+                let readback = buffers.readback.clone();
                 timestamps.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |status| {
                     // Nothing in a wgpu callback may panic: a map aborted while a thread unwinds
                     // runs it then, and a second panic aborts the process.
-                    let times = status.as_ref().ok().and_then(|_| result.slice(..).get_mapped_range().ok()).and_then(|bytes| {
-                        let a = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
-                        let b = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
-                        (b >= a && b != 0).then_some((a as f64 * seconds_per_tick, b as f64 * seconds_per_tick))
-                    });
+                    let times = status
+                        .as_ref()
+                        .ok()
+                        .and_then(|_| buffers.readback.slice(..).get_mapped_range().ok())
+                        .and_then(|bytes| {
+                            let a = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+                            let b = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+                            (b >= a && b != 0).then_some((a as f64 * seconds_per_tick, b as f64 * seconds_per_tick))
+                        });
                     if status.is_ok() {
-                        result.unmap();
+                        buffers.readback.unmap();
+                        queries.pool.recycle_buffers(buffers);
+                    } else {
+                        drop(buffers);
                     }
                     // The sample pair must survive both GPU submissions and CPU mapping.
                     drop(queries);
+                    drop(direct);
                     for (s, _, mut t) in frames {
                         t.completed_at = Some(completed_at);
                         if let Some((a, b)) = times {
@@ -412,11 +454,19 @@ impl SurfaceRenderer {
                         s.report(t);
                     }
                 });
-                queue.submit([timestamps.finish()]);
-                completion.try_send(()).ok();
+                drop(readback);
+                // This runs on whichever thread polls the device, usually the completion thread:
+                // submitted from here while the window's thread configures a surface, the
+                // resolve makes wgpu refuse the configuration. It is parked, and submitted now
+                // unless a surface is being configured; the completion thread, woken below,
+                // submits it after one that is.
+                resolves.park((queue, timestamps.finish()));
+                resolves.submit();
+                completion.wake();
             });
         } else {
             encoder.on_submitted_work_done(move || {
+                drop(direct);
                 for (s, _, mut t) in frames {
                     t.completed_at = Some(rune_core::time::now());
                     s.report(t);
@@ -425,7 +475,12 @@ impl SurfaceRenderer {
         }
         let index = queue.submit([encoder.finish()]);
         self.release_decoded(queue);
-        self.completion.try_send(()).ok();
+        #[cfg(target_os = "windows")]
+        for (planes, value) in direct_decoded {
+            windows::release_decoded(queue, &planes, value);
+        }
+        self.importer.advance_gen();
+        self.completion.wake();
         index
     }
 
@@ -441,35 +496,6 @@ impl SurfaceRenderer {
         #[cfg(not(target_os = "windows"))]
         let _ = queue;
     }
-}
-
-fn upload(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-    bytes: &[u8],
-) -> wgpu::Texture {
-    let mut desc = super::descriptor(width, height, format);
-    desc.usage |= wgpu::TextureUsages::COPY_DST;
-    let texture = device.create_texture(&desc);
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        bytes,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * format.block_copy_size(None).unwrap()),
-            rows_per_image: None,
-        },
-        desc.size,
-    );
-    texture
 }
 
 fn bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, uniform: &wgpu::Buffer, textures: &[wgpu::Texture; 2]) -> wgpu::BindGroup {
@@ -496,7 +522,7 @@ mod abi_tests {
 
         let source = include_str!("../video.wgsl");
         let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32)
+        Validator::new(ValidationFlags::all(), Capabilities::default())
             .validate(&module)
             .expect("validate video.wgsl");
         let mut layouter = Layouter::default();

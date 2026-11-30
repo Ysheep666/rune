@@ -44,7 +44,13 @@ name = "builtin_shaders"
 name = "continuous_corners"
 
 [[test]]
+name = "glass"
+
+[[test]]
 name = "targets"
+
+[[test]]
+name = "unlit"
 
 [lints]
 workspace = true

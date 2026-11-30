@@ -161,7 +161,8 @@ fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, comp: 
         .compositor(comp)
         .srgb_blend(srgb)
         .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "1".to_string()])
-        .run();
+        .try_run()
+        .unwrap();
     let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
     let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
     let info = reader.next_frame(&mut buf).unwrap();
@@ -223,6 +224,7 @@ fn opaque(_: &(), _: &mut Cx<()>) -> El {
 
 #[test]
 fn effect_in_a_faded_layer_is_faded_and_under_later_content() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     for srgb in [false, true] {
         let formats = Arc::default();
         let (w, rgba) = snap("faded", faded, srgb, Flat::new(Arc::clone(&formats)));
@@ -239,6 +241,7 @@ fn effect_in_a_faded_layer_is_faded_and_under_later_content() {
 
 #[test]
 fn rounded_clip_cuts_the_effect_corner() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     for srgb in [false, true] {
         let (w, rgba) = snap("rounded", rounded, srgb, Flat::new(Arc::default()));
         near(px(&rgba, w, 17, 17), over([32.0 / 255.0; 3], 1.0, srgb), "corner is clipped away");
@@ -252,6 +255,7 @@ fn rounded_clip_cuts_the_effect_corner() {
 
 #[test]
 fn opaque_effects_match_across_blend_modes() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     let (w, linear) = snap("opaque-linear", opaque, false, Flat::new(Arc::default()));
     let (_, gamma) = snap("opaque-gamma", opaque, true, Flat::new(Arc::default()));
     assert_eq!(linear.len(), gamma.len());
@@ -281,6 +285,7 @@ fn faded_rounded_leaf(_: &(), _: &mut Cx<()>) -> El {
 /// compositor that paints at full strength is still faded.
 #[test]
 fn a_faded_slot_is_faded_for_the_compositor() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     for srgb in [false, true] {
         for (name, view) in [("leaf", faded_leaf as fn(&(), &mut Cx<()>) -> El), ("only-child", faded_only_child), ("dimmed", dimmed)] {
             let (w, rgba) = snap(name, view, srgb, Flat::new(Arc::default()));
@@ -302,6 +307,7 @@ fn bleeding(_: &(), _: &mut Cx<()>) -> El {
 /// compositor that ignores the clip is held to it by the scissor.
 #[test]
 fn bleed_reaches_in_and_the_scissor_holds_the_clip() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     let (w, rgba) = snap("bleeding", bleeding, false, Flat { ignore_clip: true, ..Flat::new(Arc::default()) });
     near(px(&rgba, w, 20, 20), over(RED, 1.0, false), "bleed inside the clip");
     near(px(&rgba, w, 10, 20), over([32.0 / 255.0; 3], 1.0, false), "bleed outside the clip");
@@ -310,6 +316,7 @@ fn bleed_reaches_in_and_the_scissor_holds_the_clip() {
 
 #[test]
 fn an_unpainted_effect_slot_draws_nothing() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     let slots = Arc::default();
     let (w, rgba) = snap("unpainted", opaque, false, Plain(Arc::clone(&slots)));
     assert_eq!(*slots.lock().unwrap(), 1);
@@ -366,6 +373,7 @@ fn scaled_slots(_: &(), _: &mut Cx<()>) -> El {
 
 #[test]
 fn slot_reports_device_pixels_per_point_without_bleed() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     let seen = Arc::default();
     let dir = std::env::temp_dir().join(format!("rune-effect-slot-scale-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -373,7 +381,8 @@ fn slot_reports_device_pixels_per_point_without_bleed() {
     App::new(AppSpec::new("slot-scale", (96.0, 96.0), || (), scaled_slots))
         .compositor(ScaleProbe(Arc::clone(&seen)))
         .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "2".to_string()])
-        .run();
+        .try_run()
+        .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let got = seen.lock().unwrap().clone();
     assert_eq!(got, vec![(1, 2.0, 0.0), (2, 6.0, 0.0)]);
@@ -411,6 +420,7 @@ fn mixed_backdrop_slots(_: &(), _: &mut Cx<()>) -> El {
 
 #[test]
 fn only_backdrop_slots_split_the_pass_and_receive_a_backdrop_view() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     let seen = Arc::default();
     let _ = snap("backdrop-probe", mixed_backdrop_slots, false, BackdropProbe(Arc::clone(&seen)));
     let got = seen.lock().unwrap().clone();
@@ -428,6 +438,7 @@ fn only_backdrop_slots_split_the_pass_and_receive_a_backdrop_view() {
 
 #[test]
 fn inert_backdrop_slots_draw_but_hidden_and_offscreen_subtrees_do_not() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     let seen = Arc::default();
     let _ = snap("backdrop-visibility", |_, _| background()
         .child(el().inert().absolute(8.0, 8.0).size(24.0, 24.0)
@@ -482,6 +493,7 @@ fn cached_subtree_with_effect(_: &(), _: &mut Cx<()>) -> El {
 
 #[test]
 fn effect_slot_in_cached_subtree_draws_live_and_never_caches() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
     let dir = std::env::temp_dir().join(format!("rune-effect-slot-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let log = Arc::default();
@@ -495,7 +507,8 @@ fn effect_slot_in_cached_subtree_draws_live_and_never_caches() {
             "--scale".to_string(),
             "1".to_string(),
         ])
-        .run();
+        .try_run()
+        .unwrap();
     let frame2 = dir.join("frame_0001.png");
     let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&frame2).unwrap())).read_info().unwrap();
     let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
@@ -508,4 +521,230 @@ fn effect_slot_in_cached_subtree_draws_live_and_never_caches() {
     // Frame 2 must show the red paint from frame 2, not frame 1's unpainted #282828.
     let center = px(&buf, info.width, 40, 40);
     assert!(center[0] > 240 && center[1] < 15 && center[2] < 15, "frame 2 drew live red at (40, 40): {center:?}");
+}
+
+/// Paints red using `EffectSite::opacity` so tests can verify opt-in self-fading slots blend
+/// cleanly without Rune opening an isolated layer.
+struct OpacityAware {
+    flat: Flat,
+    seen: Arc<Mutex<Vec<(u32, bool, bool, f32)>>>,
+    layer_targets: Arc<Mutex<usize>>,
+}
+
+impl OpacityAware {
+    fn new(seen: Arc<Mutex<Vec<(u32, bool, bool, f32)>>>, layer_targets: Arc<Mutex<usize>>) -> Self {
+        Self { flat: Flat::new(Arc::default()), seen, layer_targets }
+    }
+
+    fn draw_with_opacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, s: &EffectSite<'_>) {
+        let bgl = self.flat.bgl.get_or_insert_with(|| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        }));
+        if !self.flat.pipes.iter().any(|(f, _)| *f == s.format) {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(format!("{CLIP_WGSL}\n{SHADER}") .into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None, bind_group_layouts: &[Some(bgl)], immediate_size: 0,
+            });
+            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: s.format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            self.flat.pipes.push((s.format, pipe));
+        }
+        let i = s.instance;
+        let bleed = i.params[2];
+        let mut data = [0.0f32; 24];
+        data[0..4].copy_from_slice(&[i.rect[0] - bleed, i.rect[1] - bleed, i.rect[2] + 2.0 * bleed, i.rect[3] + 2.0 * bleed]);
+        data[4..8].copy_from_slice(&i.clip);
+        for k in 0..4 { data[8 + k] = f32::from_bits(i.fade[k]); }
+        data[12..14].copy_from_slice(&s.origin);
+        data[14] = s.size[0] as f32;
+        data[15] = s.size[1] as f32;
+        data[16..20].copy_from_slice(&[1.0, 0.0, 0.0, s.opacity]);
+        data[20] = if s.srgb_blend { 1.0 } else { 0.0 };
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 96, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&data));
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        });
+        pass.set_pipeline(&self.flat.pipes.iter().find(|(f, _)| *f == s.format).unwrap().1);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+}
+
+impl Compositor<()> for OpacityAware {
+    fn render(&mut self, f: &mut Frame<'_, ()>) {
+        let (device, queue, size) = (f.device, f.queue, f.size);
+        let clear = f.rt.clear_color();
+        let pre: Vec<(u32, f32)> = f.rt.effect_slots().map(|s| (s.mark, s.opacity)).collect();
+        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
+        *self.layer_targets.lock().unwrap() = f.ui.layer_stats().targets;
+        let sites: Vec<(u32, f32)> = f.ui.effect_sites().into_iter().map(|s| (s.mark, s.opacity)).collect();
+        assert_eq!(pre, sites, "EffectSlot::opacity must match pre-pass EffectSite::opacity");
+        let seen = Arc::clone(&self.seen);
+        let mut draw = |phase: rune::render::EffectPhase<'_, '_>, s: &EffectSite<'_>| {
+            if let rune::render::EffectPhase::Draw(pass) = phase {
+                seen.lock().unwrap().push((s.mark, s.backdrop.is_some(), s.in_layer, s.opacity));
+                self.draw_with_opacity(device, queue, pass, s);
+            }
+        };
+        f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut draw);
+    }
+}
+
+fn self_fading_opt_in(_: &(), _: &mut Cx<()>) -> El {
+    background()
+        .child(effect(1).effect_backdrop(true).effect_applies_opacity(true).absolute(4.0, 4.0).size(36.0, 36.0).opacity(0.5))
+        .child(
+            el().effect(2).effect_backdrop(true).effect_applies_opacity(true).absolute(48.0, 4.0).size(40.0, 40.0).opacity(0.5)
+                .child(el().absolute(20.0, 20.0).size(16.0, 16.0).fill(hex("#0000ff").unwrap())),
+        )
+        .child(effect(3).effect_backdrop(true).effect_applies_opacity(true).absolute(4.0, 52.0).size(36.0, 36.0).dim(0.4))
+}
+
+#[test]
+fn self_fading_slot_with_effect_applies_opacity_skips_layer_and_reports_opacity() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
+    for srgb in [false, true] {
+        let seen = Arc::default();
+        let targets = Arc::default();
+        let (w, rgba) = snap("opt-in-self-fade", self_fading_opt_in, srgb, OpacityAware::new(Arc::clone(&seen), Arc::clone(&targets)));
+        assert_eq!(*targets.lock().unwrap(), 0, "self-fading opt-in slots need zero isolated layers");
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 3, "{got:?}");
+        for &(mark, has_bd, in_layer, opacity) in &got {
+            assert!(has_bd, "slot {mark} receives real backdrop");
+            assert!(!in_layer, "slot {mark} skips isolated layer");
+            let want = if mark == 3 { 0.4 } else { 0.5 };
+            assert!((opacity - want).abs() < 1e-4, "slot {mark}: got opacity {opacity}, want {want}");
+        }
+        near(px(&rgba, w, 20, 20), over(RED, 0.5, srgb), "leaf opt-in slot blends at 0.5");
+        near(px(&rgba, w, 56, 16), over(RED, 0.5, srgb), "container opt-in slot blends at 0.5");
+        near(px(&rgba, w, 20, 70), over(RED, 0.4, srgb), "dimmed opt-in slot blends at 0.4");
+    }
+}
+
+fn fading_ancestor_opt_in(_: &(), _: &mut Cx<()>) -> El {
+    background()
+        .child(
+            el().absolute(4.0, 4.0).size(40.0, 40.0).opacity(0.5)
+                .child(effect(1).effect_backdrop(true).effect_applies_opacity(true).size(40.0, 40.0)),
+        )
+        .child(
+            el().absolute(52.0, 4.0).size(40.0, 40.0).opacity(0.5)
+                .child(effect(2).effect_backdrop(true).effect_applies_opacity(true).size(40.0, 40.0).opacity(0.4)),
+        )
+        .child(
+            el().effect(3).effect_backdrop(true).effect_applies_opacity(true).absolute(4.0, 52.0).size(40.0, 40.0).opacity(0.5).blur(4.0),
+        )
+}
+
+#[test]
+fn fading_ancestor_and_non_opacity_isolation_remain_backdrop_roots() {
+    if !rune::render::Gpu::test_adapter_available() { return; }
+    let seen = Arc::default();
+    let targets = Arc::default();
+    let _ = snap("opt-in-backdrop-root", fading_ancestor_opt_in, false, OpacityAware::new(Arc::clone(&seen), Arc::clone(&targets)));
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(got.len(), 3, "{got:?}");
+    let find = |mark: u32| got.iter().copied().find(|s| s.0 == mark).unwrap();
+    // Slot 1: fading ancestor keeps its Backdrop Root layer and owns the 0.5 fade.
+    let s1 = find(1);
+    assert!(s1.1 && s1.2 && (s1.3 - 1.0).abs() < 1e-4, "fading ancestor isolates child: {s1:?}");
+    // Slot 2: fading ancestor stays a Backdrop Root; child pierces only its own 0.4 fade.
+    let s2 = find(2);
+    assert!(s2.1 && s2.2 && (s2.3 - 0.4).abs() < 1e-4, "child inside fading ancestor keeps only own opacity: {s2:?}");
+    // Slot 3: element's own blur requires isolation, so its layer owns both blur and opacity.
+    let s3 = find(3);
+    assert!(s3.1 && s3.2 && (s3.3 - 1.0).abs() < 1e-4, "blur on slot keeps isolated layer: {s3:?}");
+}
+
+#[test]
+fn entering_and_exiting_opt_in_glass_panel_stays_in_main_pass() {
+    use rune::render::{Gpu, KIND_LAYER, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    use rune::{Env, Runtime};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let view = |open: &bool, _: &mut Cx<bool>| -> El {
+        let mut root = background();
+        if *open {
+            root = root.child(
+                rune::col().key("panel").absolute(16.0, 16.0).size(64.0, 64.0).radius(12.0)
+                    .effect(1).effect_backdrop(true).effect_applies_opacity(true)
+                    .child(el().size(20.0, 12.0).fill(hex("#ffffff").unwrap()))
+                    .child(el().size(20.0, 12.0).fill(hex("#0000ff").unwrap())),
+            );
+        }
+        root
+    };
+    let mut rt = Runtime::new(false, view, (96.0, 96.0), Env::new(false, 1.0));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::with_format(&gpu.device, 96, 96, OFFSCREEN_FORMAT);
+    rt.frame(0.0);
+
+    let mut check_mid_fade = |rt: &mut Runtime<bool>, label: &str| {
+        let mut saw = false;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if let Some((slot_idx, slot_opacity)) = rt.effect_slot(1).map(|s| (s.index, s.opacity))
+                && (0.2..0.8).contains(&slot_opacity)
+            {
+                let layer = rt.instances.iter().position(|i| i.params[1] == KIND_LAYER).expect("fading panel children open a layer");
+                assert!((slot_idx as usize) < layer, "{label}: glass slot must sit ahead of the panel's own fade layer");
+                renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (96, 96));
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                let mut drew = None;
+                renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, s| {
+                    if let rune::render::EffectPhase::Draw(_) = phase && s.mark == 1 {
+                        drew = Some((s.in_layer, s.backdrop.is_some(), s.opacity));
+                    }
+                });
+                gpu.queue.submit([encoder.finish()]);
+                let (in_layer, has_bd, op) = drew.expect("slot 1 drew");
+                assert!(!in_layer, "{label}: self-fading panel slot must draw in main pass");
+                assert!(has_bd, "{label}: self-fading panel slot must receive real backdrop");
+                assert!((op - slot_opacity).abs() < 1e-4, "{label}: EffectSite::opacity matches EffectSlot::opacity");
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "{label}: expected a mid-fade frame");
+    };
+
+    rt.update(|open, _| *open = true);
+    rt.frame(1.0 / 60.0);
+    check_mid_fade(&mut rt, "enter");
+
+    for _ in 0..120 { rt.frame(1.0 / 60.0); }
+    rt.update(|open, _| *open = false);
+    rt.frame(1.0 / 60.0);
+    check_mid_fade(&mut rt, "exit");
 }

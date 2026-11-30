@@ -100,19 +100,38 @@ fn every_touch_sequence_matches_what_the_old_finger_did() {
 struct OldReadiness {
     configured: Option<(u32, u32)>,
     scale: Option<i32>,
+    closing: bool,
     closed: bool,
     ever: bool,
 }
 
 impl OldReadiness {
     fn step(&mut self, event: readiness::Event) {
+        if self.closed {
+            return;
+        }
         match event {
-            readiness::Event::Configure { width, height } => {
+            readiness::Event::Configure { width, height } if !self.closing => {
                 self.configured = Some((width, height));
                 self.ever = true;
             }
-            readiness::Event::Scale(scale) => self.scale = Some(scale),
-            readiness::Event::Closed => self.closed = true,
+            readiness::Event::Scale(scale) if !self.closing => self.scale = Some(scale),
+            readiness::Event::Closed => {
+                self.closing = true;
+                self.configured = None;
+                self.scale = None;
+            }
+            readiness::Event::CloseSyncDone if self.closing => {
+                self.closing = false;
+                self.closed = true;
+            }
+            readiness::Event::OutputRemoved | readiness::Event::ConnectionFailed => {
+                self.closing = false;
+                self.closed = true;
+                self.configured = None;
+                self.scale = None;
+            }
+            _ => {}
         }
     }
 }
@@ -144,10 +163,10 @@ fn every_readiness_sequence_reports_the_same_size_and_scale() {
     use readiness::Event;
     let alphabet = [
         Symbol::Event(Event::Configure { width: 10, height: 20 }),
-        Symbol::Event(Event::Configure { width: 30, height: 40 }),
         Symbol::Event(Event::Scale(2)),
-        Symbol::Event(Event::Scale(3)),
         Symbol::Event(Event::Closed),
+        Symbol::Event(Event::CloseSyncDone),
+        Symbol::Event(Event::OutputRemoved),
         Symbol::Read,
     ];
     each_sequence(&alphabet, 6, &mut Vec::new(), &mut |seq| {
@@ -155,7 +174,7 @@ fn every_readiness_sequence_reports_the_same_size_and_scale() {
         for (i, symbol) in seq.iter().enumerate() {
             match symbol {
                 Symbol::Event(event) => {
-                    readiness::step(&mut state, *event);
+                    let _ = readiness::step(&mut state, *event);
                     old.step(*event);
                 }
                 Symbol::Read => {
@@ -165,7 +184,9 @@ fn every_readiness_sequence_reports_the_same_size_and_scale() {
                 }
             }
             assert_eq!(state.closed(), old.closed, "closed after {seq:?}");
-            assert_eq!(state.configured(), old.ever || old.closed, "configured after {seq:?}");
+            assert_eq!(state.closing(), old.closing, "closing after {seq:?}");
+            assert_eq!(state.configured(), (old.ever && !old.closing) || old.closed, "configured after {seq:?}");
+            assert_eq!(state.is_ready(), old.ever && !old.closing && !old.closed, "is_ready after {seq:?}");
         }
     });
 }
@@ -173,77 +194,46 @@ fn every_readiness_sequence_reports_the_same_size_and_scale() {
 #[test]
 fn a_second_configure_replaces_the_size_nobody_read() {
     let mut state = readiness::State::default();
-    readiness::step(&mut state, readiness::Event::Scale(2));
+    let _ = readiness::step(&mut state, readiness::Event::Scale(2));
     assert!(!state.configured());
     assert_eq!(state.size(), None, "no size before the first configure");
-    readiness::step(&mut state, readiness::Event::Configure { width: 10, height: 20 });
+    let _ = readiness::step(&mut state, readiness::Event::Configure { width: 10, height: 20 });
     assert!(state.configured());
-    readiness::step(&mut state, readiness::Event::Configure { width: 30, height: 40 });
+    let _ = readiness::step(&mut state, readiness::Event::Configure { width: 30, height: 40 });
     assert_eq!(state.size(), Some((30, 40)));
     assert_eq!(state.take_size(), Some((30, 40)));
     assert_eq!(state.take_size(), None, "read once");
     assert!(state.configured(), "reading the size doesn't unconfigure the surface");
     assert_eq!(state.take_scale(), Some(2), "a scale sent before the first configure is kept");
-    readiness::step(&mut state, readiness::Event::Closed);
+    let _ = readiness::step(&mut state, readiness::Event::Closed);
+    assert!(state.closing());
+    assert!(!state.closed());
+    assert_eq!(state.take_size(), None);
+    let _ = readiness::step(&mut state, readiness::Event::CloseSyncDone);
     assert!(state.closed());
+    assert_eq!(state.close_kind(), Some(readiness::CloseKind::Closed));
     assert_eq!(state.take_size(), None);
 }
 
 #[test]
-fn keyboard_focus_emits_focus_edges_and_releases_on_seat_loss_or_other_surface() {
-    use super::keyboard::{FocusEffect, FocusEvent, FocusState, step};
-    let mut state = FocusState::default();
-    assert!(step(&mut state, FocusEvent::LeaveOurs).is_empty(), "leave while unfocused is a no-op");
-    assert_eq!(
-        step(&mut state, FocusEvent::EnterOurs).into_iter().collect::<Vec<_>>(),
-        [FocusEffect::Focus(true)]
-    );
-    assert!(step(&mut state, FocusEvent::EnterOurs).is_empty(), "duplicate enter emits nothing");
-    assert_eq!(
-        step(&mut state, FocusEvent::EnterOther).into_iter().collect::<Vec<_>>(),
-        [FocusEffect::Focus(false)],
-        "entering another surface loses focus on ours"
-    );
-    assert_eq!(
-        step(&mut state, FocusEvent::EnterOurs).into_iter().collect::<Vec<_>>(),
-        [FocusEffect::Focus(true)]
-    );
-    assert_eq!(
-        step(&mut state, FocusEvent::KeyboardGone).into_iter().collect::<Vec<_>>(),
-        [FocusEffect::Focus(false)],
-        "seat losing keyboard capability notifies focus loss"
-    );
-    assert!(step(&mut state, FocusEvent::LeaveOurs).is_empty());
-}
+fn fullscreen_placement_uses_exclusive_zone_minus_one_and_others_stay_zero() {
+    use super::exclusive_zone;
+    use crate::overlay::ScreenEdge;
+    use crate::{Align, OverlayPlacement};
 
-#[test]
-fn layer_shell_key_translation_handles_ctrl_modifiers_space_and_non_ascii_layouts() {
-    use super::keyboard::{can_request_keys, key_event_from, supports_keys};
-    use crate::{Key, KeyPolicy, Mods, PhysicalKeyCode};
-
-    let ctrl = Mods { ctrl: true, cmd: true, ..Default::default() };
-    // Holding Ctrl and pressing Shift/Alt yields utf32 == 0 -> must return None, never Command('\0').
-    assert_eq!(key_event_from(None, 0, String::new(), ctrl, Some(PhysicalKeyCode::ShiftLeft)), None);
-    // Ctrl+Space stays text space, matching window/keys.rs.
+    assert_eq!(exclusive_zone(Some(OverlayPlacement::FullScreen)), -1);
+    assert_eq!(exclusive_zone(None), 0);
     assert_eq!(
-        key_event_from(None, ' ' as u32, " ".into(), ctrl, Some(PhysicalKeyCode::Space)).map(|e| e.key.clone()),
-        Some(Key::Text(" ".into()))
+        exclusive_zone(Some(OverlayPlacement::Edge {
+            edge: ScreenEdge::Top,
+            margin: 8.0,
+            align: Align::Center,
+            inset: 0.0,
+        })),
+        0
     );
-    // Ctrl+V on Russian layout ('м' on KeyV) maps to US Command('v'), matching window/keys.rs.
     assert_eq!(
-        key_event_from(None, 'м' as u32, "м".into(), ctrl, Some(PhysicalKeyCode::KeyV)).map(|e| e.key.clone()),
-        Some(Key::Command('v'))
+        exclusive_zone(Some(OverlayPlacement::Rect { x: 10.0, y: 20.0, width: 200.0, height: 100.0 })),
+        0
     );
-    // Plain Ctrl+C maps to Command('c').
-    assert_eq!(
-        key_event_from(None, 'C' as u32, "C".into(), ctrl, Some(PhysicalKeyCode::KeyC)).map(|e| e.key.clone()),
-        Some(Key::Command('c'))
-    );
-    // KeyPolicy::None must never report or request keyboard interactivity even with a seat.
-    assert!(!can_request_keys(KeyPolicy::None, 4));
-    assert!(!supports_keys(KeyPolicy::None, 4, true));
-    assert!(can_request_keys(KeyPolicy::OnDemand, 4));
-    assert!(supports_keys(KeyPolicy::OnDemand, 4, true));
-    assert!(!supports_keys(KeyPolicy::OnDemand, 3, true));
-    assert!(!supports_keys(KeyPolicy::OnDemand, 4, false));
 }

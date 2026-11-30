@@ -1,0 +1,1 @@
+- Input: `El::press_through()` lets a dismiss layer (a menu scrim) run its own `on_press` first and then hand the same press to the element under it, so one click outside a searchable popup both closes the menu and activates the control it covered. Touch presses stay on the layer: they defer `on_press` to the tap and do not fall through.

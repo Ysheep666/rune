@@ -5,7 +5,16 @@ use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
 use wasm_bindgen::JsCast;
 use winit::event_loop::EventLoopProxy;
 use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
-use super::{Wake, app::{CompositorFrame, WebApp}, cpu_canvas, health};
+pub(super) use super::draw::{CpuFallbackOutcome, Draw};
+use super::{Wake, app::{CompositorFrame, WebApp}, health};
+
+/// An acquired web GPU device and canvas surface, plus an optional prebuilt renderer whose
+/// deferred WebGL2 shader links have already completed and passed verification.
+pub(super) struct ReadyGpu {
+    pub(super) gpu: Gpu,
+    pub(super) surface: wgpu::Surface<'static>,
+    pub(super) renderer: Option<Renderer>,
+}
 
 /// The GPU's side of the page: its device, the canvas's surface and Rune's renderer.
 pub(super) struct GpuSide {
@@ -14,6 +23,20 @@ pub(super) struct GpuSide {
     pub(super) config: wgpu::SurfaceConfiguration,
     pub(super) renderer: Renderer,
     pub(super) backend: wgpu::Backend,
+    pub(super) damage: crate::window::damage::Damage,
+    configure_gen: Rc<Cell<u64>>,
+    health: Rc<RefCell<(crate::machine::Seq, super::web_math::SurfaceHealth)>>,
+    retry_due: Rc<Cell<Option<crate::machine::Attempt>>>,
+    proxy: EventLoopProxy<Wake>,
+}
+
+impl GpuSide {
+    /// Generation counter incremented on every surface configuration so `Damage` always draws
+    /// whole after a resize, blend switch, or outdated-surface reconfigure, including across
+    /// asynchronous WebGPU error-scope completion and `Draw::HandingOver -> Draw::Gpu` moves.
+    pub(super) fn surface_generation(&self) -> u64 {
+        self.configure_gen.get()
+    }
 }
 
 /// A GPU device or WebGL2 context loss waiting for `Browser::lost_device` to handle.
@@ -34,79 +57,34 @@ impl Loss {
     }
 }
 
-/// Who draws the page's frames, and how far the GPU is (the native CPU-first window's
-/// `SurfaceMode`, with two canvases for its two surfaces).
-pub(super) enum Draw {
-    /// The CPU paints into its canvas under the GPU's, which stays see-through and takes the
-    /// input. `failed`: the GPU won't come automatically (no WebGPU, or it was lost until restore).
-    Cpu { cpu: cpu_canvas::CpuCanvas, failed: bool },
-    /// The GPU is made and its canvas configured, still see-through. `built` turns true once
-    /// the queue has answered a submit made after the renderer's pipelines, so the browser has
-    /// compiled them; the CPU paints on meanwhile. Then one frame is drawn by both from the same
-    /// instances, and nothing new until the GPU's is done (`done`): its canvas then shows over
-    /// the CPU's, which goes.
-    HandingOver { cpu: cpu_canvas::CpuCanvas, side: GpuSide, built: Rc<Cell<bool>>, done: Option<Rc<Cell<bool>>>, since: Instant },
-    Gpu(GpuSide),
-    /// WebGL2 context lost on a GPU-first inline or document page that cannot overlay a CPU
-    /// canvas; redraws pause until `webglcontextrestored` rebuilds `GpuSide`.
-    ContextLost,
-    /// Only while one state is taken apart for the next: no frame sees it.
-    Moving,
-}
-
-impl Draw {
-    pub(super) fn gpu(&self) -> Option<&GpuSide> {
-        match self {
-            Draw::HandingOver { side, .. } | Draw::Gpu(side) => Some(side),
-            Draw::Cpu { .. } | Draw::ContextLost | Draw::Moving => None,
-        }
-    }
-
-    pub(super) fn gpu_mut(&mut self) -> Option<&mut GpuSide> {
-        match self {
-            Draw::HandingOver { side, .. } | Draw::Gpu(side) => Some(side),
-            Draw::Cpu { .. } | Draw::ContextLost | Draw::Moving => None,
-        }
-    }
-
-    /// The GPU's hand-over frame is drawn and not finished: nothing new is drawn until it is.
-    pub(super) fn waiting_for_gpu(&self) -> bool {
-        matches!(self, Draw::HandingOver { done: Some(done), .. } if !done.get())
-    }
-
-    pub(super) fn kind(&self) -> super::web_math::WebDrawKind {
-        use super::web_math::WebDrawKind;
-        match self {
-            Draw::Cpu { .. } => WebDrawKind::Cpu,
-            Draw::HandingOver { .. } => WebDrawKind::HandingOver { waiting_for_gpu: self.waiting_for_gpu() },
-            Draw::Gpu(_) => WebDrawKind::Gpu,
-            Draw::ContextLost => WebDrawKind::ContextLost,
-            Draw::Moving => WebDrawKind::Moving,
-        }
-    }
-}
-
 /// Probes WebGPU for an adapter and device before touching `canvas`.
 ///
 /// Calling `canvas.getContext("webgpu")` permanently locks the canvas to WebGPU even if
 /// `requestAdapter` or `requestDevice` then fails, blocking any WebGL2 fallback on the same
 /// canvas. wgpu's WebGPU backend does not need a surface to request an adapter or device, so
 /// the canvas surface is created only after both succeed.
-async fn try_webgpu(canvas: &web_sys::HtmlCanvasElement, features: wgpu::Features)
-    -> Result<(Gpu, wgpu::Surface<'static>), String> {
+pub(super) async fn try_webgpu(
+    canvas: &web_sys::HtmlCanvasElement,
+    features: wgpu::Features,
+    reject_software: bool,
+) -> Result<(Gpu, wgpu::Surface<'static>), String> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
     let instance = wgpu::Instance::new(descriptor);
-    let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower, compatible_surface: None,
-        force_fallback_adapter: false, apply_limit_buckets: false,
-    }).await.map_err(|e| e.to_string())?;
+    let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
+        .await.map_err(|e| e.to_string())?;
+    super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
     let required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rune web"), required_features: adapter.features() & features,
         required_limits, experimental_features: Default::default(),
         memory_hints: Default::default(), trace: Default::default(),
     }).await.map_err(|e| format!("GPU device: {e}"))?;
+    if reject_software && health::is_software_device(&device) {
+        let summary = health::summary(&device);
+        device.destroy();
+        return Err(format!("software/fallback WebGPU adapter rejected ({summary})"));
+    }
     let surface = match instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())) {
         Ok(surface) => surface,
         Err(e) => {
@@ -119,17 +97,27 @@ async fn try_webgpu(canvas: &web_sys::HtmlCanvasElement, features: wgpu::Feature
 
 /// Creates a WebGL2 surface and device on `canvas`. Unlike WebGPU, `wgpu-hal`'s WebGL2 backend
 /// discovers its adapter from the surface's `WebGL2RenderingContext`, so the surface comes first.
+/// Yields a browser macrotask between synchronous stages (`create_surface`, `request_adapter`,
+/// `request_device`) so the browser can paint and handle input between them.
 #[cfg(feature = "webgl")]
-pub(super) async fn try_webgl2(canvas: &web_sys::HtmlCanvasElement, features: wgpu::Features)
-    -> Result<(Gpu, wgpu::Surface<'static>), String> {
+pub(super) async fn try_webgl2(
+    canvas: &web_sys::HtmlCanvasElement,
+    features: wgpu::Features,
+    quitting: &std::sync::atomic::AtomicBool,
+    reject_software: bool,
+) -> Result<(Gpu, wgpu::Surface<'static>), String> {
+    use std::sync::atomic::Ordering;
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::GL;
     let instance = wgpu::Instance::new(descriptor);
     let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())?;
-    let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower, compatible_surface: Some(&surface),
-        force_fallback_adapter: false, apply_limit_buckets: false,
-    }).await.map_err(|e| e.to_string())?;
+    super::yield_turn().await;
+    if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
+    let adapter = instance.request_adapter(&super::web_math::adapter_options(Some(&surface)))
+        .await.map_err(|e| e.to_string())?;
+    super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
+    super::yield_turn().await;
+    if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
     let adapter_limits = adapter.limits();
     let required_limits = wgpu::Limits::downlevel_webgl2_defaults()
         .using_resolution(adapter_limits.clone())
@@ -139,24 +127,43 @@ pub(super) async fn try_webgl2(canvas: &web_sys::HtmlCanvasElement, features: wg
         required_limits, experimental_features: Default::default(),
         memory_hints: Default::default(), trace: Default::default(),
     }).await.map_err(|e| format!("GPU device: {e}"))?;
+    if quitting.load(Ordering::Acquire) {
+        device.destroy();
+        return Err("app quit".into());
+    }
     Ok((Gpu::from_device(instance, adapter, device, queue), surface))
 }
 
-pub(super) async fn gpu(canvas: web_sys::HtmlCanvasElement, features: wgpu::Features) -> Result<(Gpu, wgpu::Surface<'static>), String> {
+pub(super) async fn gpu(
+    canvas: web_sys::HtmlCanvasElement,
+    features: wgpu::Features,
+    quitting: &std::sync::atomic::AtomicBool,
+    reject_software: bool,
+) -> Result<(Gpu, wgpu::Surface<'static>), String> {
+    #[cfg(not(feature = "webgl"))]
+    let _ = quitting;
     let mut webgpu_err = None;
     for &backend in super::web_math::backend_order(health::has_navigator_gpu(), cfg!(feature = "webgl")) {
         match backend {
-            super::web_math::WebBackend::WebGpu => match try_webgpu(&canvas, features).await {
+            super::web_math::WebBackend::WebGpu => match try_webgpu(&canvas, features, reject_software).await {
                 Ok(pair) => return Ok(pair),
                 Err(err) => webgpu_err = Some(err),
             },
             super::web_math::WebBackend::WebGl2 => {
                 #[cfg(feature = "webgl")]
-                match try_webgl2(&canvas, features).await {
-                    Ok(pair) => return Ok(pair),
-                    Err(gl_err) => {
-                        let webgpu = webgpu_err.as_deref().unwrap_or("navigator.gpu unavailable");
-                        return Err(format!("WebGPU ({webgpu}) and WebGL2 ({gl_err}) unavailable"));
+                {
+                    if webgpu_err.is_some() {
+                        super::yield_turn().await;
+                        if quitting.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err("app quit".into());
+                        }
+                    }
+                    match try_webgl2(&canvas, features, quitting, reject_software).await {
+                        Ok(pair) => return Ok(pair),
+                        Err(gl_err) => {
+                            let webgpu = webgpu_err.as_deref().unwrap_or("navigator.gpu unavailable");
+                            return Err(format!("WebGPU ({webgpu}) and WebGL2 ({gl_err}) unavailable"));
+                        }
                     }
                 }
             }
@@ -169,24 +176,61 @@ pub(super) async fn gpu(canvas: web_sys::HtmlCanvasElement, features: wgpu::Feat
 /// The GPU's side for a canvas of `size`: the surface configured, the renderer made, and the
 /// text system told its masks are the renderer's to fill from now on. `lost` records the reason
 /// and wakes `proxy` if the device is lost.
-pub(super) fn gpu_side(gpu: Gpu, surface: wgpu::Surface<'static>, size: (u32, u32), rt: &mut RuntimeCore, lost: Rc<RefCell<Option<Loss>>>, proxy: EventLoopProxy<Wake>) -> Result<GpuSide, String> {
+pub(super) fn gpu_side(
+    ready: ReadyGpu,
+    size: (u32, u32),
+    rt: &mut RuntimeCore,
+    policy: crate::GpuLossPolicy,
+    lost: Rc<RefCell<Option<Loss>>>,
+    proxy: EventLoopProxy<Wake>,
+) -> Result<GpuSide, String> {
+    let ReadyGpu { gpu, surface, renderer: prebuilt } = ready;
     let Some((config, format)) = canvas_config(&gpu, &surface, size, rt.srgb_blend()) else {
+        drop(prebuilt);
+        gpu.device.destroy();
         return Err("WebGPU canvas has no supported configuration".into());
     };
     let backend = gpu.adapter.get_info().backend;
     let is_gl = backend == wgpu::Backend::Gl;
-    surface.configure(&gpu.device, &config);
-    health::watch(&gpu.device, move |why| {
+    let watch_proxy = proxy.clone();
+    let restore = health::watch(&gpu.device, gpu.lost_flag(), policy == crate::GpuLossPolicy::Terminal, move |why| {
         *lost.borrow_mut() = Some(if is_gl { Loss::WebGl(why) } else { Loss::WebGpu(why) });
-        proxy.send_event(Wake::App).ok();
+        watch_proxy.send_event(Wake::App).ok();
     });
-    let mut renderer = Renderer::new(&gpu.device, format);
+    gpu.set_web_restore(restore);
+    let mut renderer = match prebuilt {
+        Some(mut renderer) => {
+            if renderer.format() != format {
+                renderer.try_set_format(&gpu.device, format)?;
+            }
+            renderer
+        }
+        None => Renderer::try_new(&gpu.device, format)?,
+    };
+    renderer.attach_gpu(&gpu);
+    let check_proxy = proxy.clone();
+    renderer.set_uber_check_wake(std::sync::Arc::new(move || {
+        check_proxy.send_event(Wake::GpuCheck).ok();
+    }));
     renderer.set_srgb_blend(!format.is_srgb());
     renderer.attach_text(&mut rt.text.atlas);
     // Re-upload every placed glyph row and outline record on a fresh renderer (for example after
     // a WebGL2 context restore, where a previous renderer had already cleared `atlas.dirty`).
     rt.text.atlas.invalidate();
-    Ok(GpuSide { gpu, surface, config, renderer, backend })
+    let side = GpuSide {
+        gpu,
+        surface,
+        config,
+        renderer,
+        backend,
+        damage: crate::window::damage::Damage::default(),
+        configure_gen: Rc::new(Cell::new(0)),
+        health: Rc::new(RefCell::new((crate::machine::Seq::default(), super::web_math::SurfaceHealth::default()))),
+        retry_due: Rc::new(Cell::new(None)),
+        proxy,
+    };
+    configure_surface(&side);
+    Ok(side)
 }
 
 /// The canvas's configuration for `size`, and the format the renderer draws in: the canvas's,
@@ -198,7 +242,7 @@ pub(super) fn canvas_config(gpu: &Gpu, surface: &wgpu::Surface<'static>, size: (
     config.present_mode = wgpu::PresentMode::Fifo;
     let caps = surface.get_capabilities(&gpu.adapter);
     let backend = gpu.adapter.get_info().backend;
-    config.usage = super::web_math::surface_usage(caps.usages, backend, drift_wanted());
+    config.usage = super::web_math::surface_usage(caps.usages, backend);
     let chosen = super::web_math::select_surface_formats(config.format, &caps.formats, backend, srgb_blend);
     config.format = chosen.surface;
     if let Some(view) = chosen.view_format {
@@ -226,7 +270,7 @@ pub(super) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore) {
         reconfigure = true;
     }
     if reconfigure {
-        side.surface.configure(&side.gpu.device, &side.config);
+        configure_surface(side);
     }
     if side.renderer.format() != chosen.render {
         crate::window::rebuild_renderer_core(&side.gpu.device, &mut side.renderer, chosen.render, rt);
@@ -234,8 +278,95 @@ pub(super) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore) {
     side.renderer.set_srgb_blend(chosen.srgb_blend());
 }
 
+/// Configures `side.surface` through the guarded web helper and updates `side.health` with its
+/// outcome (synchronously on WebGL2, asynchronously on WebGPU).
+pub(super) fn configure_surface(side: &GpuSide) {
+    use super::web_math::{CONFIGURE_MAX_FAILURES, SurfaceHealthEffect, SurfaceHealthEvent};
+    let attempt = {
+        let mut h = side.health.borrow_mut();
+        let (seq, state) = &mut *h;
+        let attempt = seq.next();
+        state.step(seq, SurfaceHealthEvent::Begin(attempt));
+        attempt
+    };
+    side.configure_gen.set(side.configure_gen.get().wrapping_add(1));
+    let configure_gen = side.configure_gen.clone();
+    let health = side.health.clone();
+    let retry_due = side.retry_due.clone();
+    let proxy = side.proxy.clone();
+    crate::window::configure_then(&side.surface, &side.gpu, &side.config, move |res| {
+        if res.is_err() {
+            configure_gen.set(configure_gen.get().wrapping_add(1));
+        }
+        let effects = {
+            let mut h = health.borrow_mut();
+            let (seq, state) = &mut *h;
+            state.step(seq, SurfaceHealthEvent::Outcome { attempt, error: res.err() })
+        };
+        for effect in effects {
+            match effect {
+                SurfaceHealthEffect::ReportFirst(err) => {
+                    web_sys::console::error_1(&format!("rune: web canvas surface refused configuration: {err}").into());
+                }
+                SurfaceHealthEffect::ReportGaveUp(err) => {
+                    web_sys::console::error_1(&format!(
+                        "rune: web canvas surface gave up after {CONFIGURE_MAX_FAILURES} failures, waiting for resize: {err}"
+                    ).into());
+                }
+                SurfaceHealthEffect::ScheduleRetry { attempt, delay } => {
+                    let retry_due = retry_due.clone();
+                    let proxy = proxy.clone();
+                    super::after(delay, move || {
+                        retry_due.set(Some(attempt));
+                        proxy.send_event(Wake::App).ok();
+                    });
+                }
+                SurfaceHealthEffect::Configure => {}
+            }
+        }
+    });
+}
+
+/// Runs a due configure retry if the surface is not suspended. Returns `true` when it
+/// reconfigured the surface (which clears the canvas and invalidates the last presented frame).
+pub(super) fn drain_configure_retry(side: &GpuSide, suspended: bool) -> bool {
+    let mut due = side.retry_due.take();
+    let should_configure = {
+        let mut h = side.health.borrow_mut();
+        let (seq, state) = &mut *h;
+        state.drain_retry(seq, &mut due, suspended)
+    };
+    side.retry_due.set(due);
+    if should_configure {
+        configure_surface(side);
+    }
+    should_configure
+}
+
+pub(super) fn can_draw(side: &GpuSide) -> bool {
+    side.health.borrow().1.can_draw()
+}
+
+pub(super) fn on_presented(side: &GpuSide) {
+    let mut h = side.health.borrow_mut();
+    let (seq, state) = &mut *h;
+    state.step(seq, super::web_math::SurfaceHealthEvent::Presented);
+}
+
+/// Wakes a surface that was retrying or had given up so a resize can reconfigure it.
+pub(super) fn on_resized(side: &GpuSide) -> bool {
+    let was_blocked = !can_draw(side);
+    let mut h = side.health.borrow_mut();
+    let (seq, state) = &mut *h;
+    state.step(seq, super::web_math::SurfaceHealthEvent::Resized);
+    was_blocked
+}
+
 /// Acquires the next canvas texture, reconfiguring and retrying once on `Outdated`/`Lost`.
 pub(super) fn acquire_texture(side: &mut GpuSide) -> Result<wgpu::SurfaceTexture, crate::window::Missed> {
+    if !can_draw(side) {
+        return Err(crate::window::Missed::Occluded);
+    }
     use super::web_math::{WebAcquireAction, WebAcquireStatus, web_acquire_action};
     let mut retries = 1u8;
     loop {
@@ -253,7 +384,10 @@ pub(super) fn acquire_texture(side: &mut GpuSide) -> Result<wgpu::SurfaceTexture
         match web_acquire_action(status, retries) {
             WebAcquireAction::UseTexture => return Ok(frame.expect("ready acquisition carries texture")),
             WebAcquireAction::ReconfigureAndRetry => {
-                side.surface.configure(&side.gpu.device, &side.config);
+                configure_surface(side);
+                if !can_draw(side) {
+                    return Err(crate::window::Missed::Occluded);
+                }
                 retries -= 1;
             }
             WebAcquireAction::Miss(missed) => return Err(missed),
@@ -266,31 +400,71 @@ pub(super) struct PreparedGpu {
     frame: wgpu::SurfaceTexture,
     encoder: wgpu::CommandEncoder,
     size: (u32, u32),
-    armed: bool,
+    armed_cycle: bool,
     readback: bool,
     copy: Option<Readback>,
 }
 
-/// Uploads dirty images, registers the renderer's frame wake, arms a cycle-only frame when `tick`
-/// applies, and opens the command encoder.
+/// Uploads dirty images, registers the renderer's frame wake, plans retained partial damage (or a
+/// cycle-only frame when `tick` applies), and opens the command encoder.
 pub(super) fn prepare_gpu_frame(
     side: &mut GpuSide,
     rt: &mut RuntimeCore,
     frame: wgpu::SurfaceTexture,
     readback: bool,
     tick: bool,
+    compositor_draws_own: bool,
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
+    let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
     side.renderer.set_frame_wake(rt.live_wake());
-    // A loop-only step (`runtime/paint/cycle.rs`) writes only the dots it changed, and redraws
-    // only where they are, into the last frame the renderer keeps, which is copied to the canvas.
+    // A loop-only step (`runtime/paint/cycle.rs`) writes only the dots it changed; any other frame
+    // diffs against the previous instance list (`Damage::plan`) and redraws only changed regions
+    // into the renderer's retained texture, then copies or blits it to the canvas.
     let (paint, slots) = rt.cycle_paint();
-    let armed = tick && side.config.usage.contains(wgpu::TextureUsages::COPY_DST)
-        && side.renderer.arm_cycle(&side.gpu.device, &side.gpu.queue, paint, &rt.instances, &slots, rt.clear_color(), size, side.config.format).is_ok();
-    side.renderer.next_instances(paint, tick.then_some(slots));
+    let copy_dst = side.config.usage.contains(wgpu::TextureUsages::COPY_DST);
+    let swap = side.surface_generation();
+    let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
+    let in_place = !images_changed && !compositor_draws_own;
+    let cycle_ok = tick
+        && in_place
+        && side.damage.can_patch_loop(&rt.instances, &slots, size, rt.clear_color(), swap, atlas).is_ok();
+    let armed_cycle = cycle_ok
+        && side.renderer.arm_cycle(
+            &side.gpu.device,
+            &side.gpu.queue,
+            paint,
+            &rt.instances,
+            &slots,
+            rt.clear_color(),
+            size,
+            side.config.format,
+            copy_dst,
+        ).is_ok();
+    if armed_cycle {
+        side.damage.patched(&rt.instances, &slots);
+    } else if let crate::window::damage::Plan::Part { draw, .. } = side.damage.plan(
+        &rt.instances,
+        size,
+        rt.clear_color(),
+        swap,
+        atlas,
+        in_place,
+    ) {
+        side.renderer.arm_damage(
+            &side.gpu.device,
+            &side.gpu.queue,
+            &draw,
+            rt.clear_color(),
+            size,
+            side.config.format,
+            copy_dst,
+        );
+    }
+    side.renderer.next_instances(paint, armed_cycle.then_some(slots));
     let encoder = side.gpu.device.create_command_encoder(&Default::default());
-    PreparedGpu { frame, encoder, size, armed, readback, copy: None }
+    PreparedGpu { frame, encoder, size, armed_cycle, readback, copy: None }
 }
 
 /// Encodes the UI or custom compositor pass (plus optional hand-over drift readback copy) into
@@ -302,16 +476,11 @@ pub(super) fn encode_gpu_frame(
     dt: f64,
     update_ms: f64,
 ) -> bool {
-    let comp_animating = if prepared.armed {
-        // Rune's default frame (a compositor that drew its own would have kept this a whole one):
-        // nothing draws into the canvas but the copy of the kept frame.
-        let rt = app.rt_mut();
-        side.renderer.set_fade_stops(rt.fade_stops());
-        side.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, &rt.instances, prepared.size);
-        side.renderer.draw_armed(&mut prepared.encoder, &prepared.frame.texture);
-        false
-    } else if app.has_compositor() {
-        let target = prepared.frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(side.renderer.format()), ..Default::default() });
+    let target = prepared.frame.texture.create_view(&wgpu::TextureViewDescriptor {
+        format: (side.renderer.format() != side.config.format).then_some(side.renderer.format()),
+        ..Default::default()
+    });
+    let comp_animating = if app.has_compositor() && !prepared.armed_cycle {
         app.render_compositor(CompositorFrame {
             device: &side.gpu.device,
             queue: &side.gpu.queue,
@@ -324,7 +493,6 @@ pub(super) fn encode_gpu_frame(
             ui: &mut side.renderer,
         })
     } else {
-        let target = prepared.frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(side.renderer.format()), ..Default::default() });
         let rt = app.rt_mut();
         let clear = rt.clear_color();
         crate::frame::host_step::draw_ui(&mut side.renderer, &side.gpu, &mut prepared.encoder, &target, rt, prepared.size, clear);
@@ -372,6 +540,7 @@ pub(super) fn submit_gpu_frame(
     side.renderer.submit(&side.gpu.queue, prepared.encoder);
     before_present();
     side.gpu.queue.present(prepared.frame);
+    on_presented(side);
     prepared.copy
 }
 
@@ -392,10 +561,10 @@ impl Readback {
     pub(super) fn count(self, cpu: Vec<u8>) {
         let Readback { buffer, row, size: (w, h), rgba, poll_device } = self;
         let buffer = Rc::new(buffer);
-        let mapped = buffer.clone();
         let done = Rc::new(Cell::new(false));
-        let mark_done = done.clone();
+        let state = PageOnly((buffer.clone(), done.clone()));
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let PageOnly((mapped, mark_done)) = &state;
             mark_done.set(true);
             if result.is_err() { return; }
             let (mut differing, mut max) = (0u32, 0u8);
@@ -437,38 +606,99 @@ pub(super) fn drift_wanted() -> bool {
     js_sys::Reflect::get(&js_sys::global(), &"__runeDrift".into()).is_ok_and(|v| js_sys::Array::is_array(&v))
 }
 
-/// A flag the GPU's queue sets once the work submitted so far is done, waking the loop.
-/// On WebGL2 (`wgpu-core`), schedules lightweight non-blocking `Device::poll` ticks until the
-/// callback fires or `FINISH_LIMIT` passes; on WebGPU the browser resolves it from its task queue.
-pub(super) fn when_done(side: &GpuSide, proxy: &EventLoopProxy<Wake>) -> Rc<Cell<bool>> {
-    let flag = Rc::new(Cell::new(false));
-    let set = PageOnly((flag.clone(), proxy.clone()));
-    side.gpu.queue.on_submitted_work_done(move || {
-        let PageOnly((flag, proxy)) = &set;
-        flag.set(true);
-        proxy.send_event(Wake::App).ok();
-    });
-    if super::web_math::needs_device_poll(side.backend) {
-        poll_until_done(side.gpu.device.clone(), &flag, Instant::now() + FINISH_LIMIT);
-    }
-    flag
+/// Keeps an active `on_submitted_work_done` callback barrier alive. Dropping it cancels any
+/// further WebGL2 rAF polling for that barrier.
+pub(super) struct DoneBarrier {
+    done: Rc<Cell<bool>>,
 }
 
-/// Interval between WebGL2 `Device::poll` checks while an async wgpu callback is pending.
-const POLL_INTERVAL: Duration = Duration::from_millis(8);
-
-/// Drives `wgpu-core` callbacks on WebGL2 after yielding to the browser event loop (WebGL2 sync
-/// objects only transition to `SIGNALED` across turns). Stops as soon as `flag` flips, is dropped,
-/// the device reports an error, or `deadline` passes.
-fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadline: Instant) {
-    fn step(device: wgpu::Device, weak: std::rc::Weak<Cell<bool>>, deadline: Instant) {
-        let Some(flag) = weak.upgrade() else { return };
-        if flag.get() || Instant::now() >= deadline { return; }
-        if device.poll(wgpu::PollType::Poll).is_err() || flag.get() { return; }
-        super::after(POLL_INTERVAL, move || step(device, weak, deadline));
+impl DoneBarrier {
+    pub(super) fn is_done(&self) -> bool {
+        self.done.get()
     }
-    let weak = Rc::downgrade(flag);
-    super::after(Duration::ZERO, move || step(device, weak, deadline));
+}
+
+/// A barrier the GPU's queue marks done once the work submitted so far finishes, waking the loop.
+/// On WebGL2 (`wgpu-core`), schedules non-blocking `Device::poll(PollType::Poll)` checks on
+/// `requestAnimationFrame` via `GlSyncPoll` until the callback fires or `FINISH_LIMIT` passes;
+/// on WebGPU the browser resolves it from its task queue.
+pub(super) fn when_done(side: &GpuSide, proxy: &EventLoopProxy<Wake>, event: Wake) -> DoneBarrier {
+    let done = Rc::new(Cell::new(false));
+    let set = PageOnly((done.clone(), proxy.clone()));
+    side.gpu.queue.on_submitted_work_done(move || {
+        let PageOnly((done, proxy)) = &set;
+        done.set(true);
+        proxy.send_event(event).ok();
+    });
+    if super::web_math::needs_device_poll(side.backend) {
+        poll_until_done(side.gpu.device.clone(), &done, Instant::now() + FINISH_LIMIT);
+    }
+    DoneBarrier { done }
+}
+
+/// Drives `wgpu-core` callbacks on WebGL2 from `requestAnimationFrame` turns (WebGL2 sync
+/// objects only transition to `SIGNALED` across browser turns, and polling on rAF stays
+/// phase-locked to display vsync instead of drifting on a fixed timer). Stops as soon as `flag`
+/// flips, is dropped, the device reports an error, or `deadline` passes.
+fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadline: Instant) {
+    use super::web_math::handover_machine::{GlSyncPoll, GlSyncPollEffect, GlSyncPollEvent};
+
+    struct PollLoop {
+        device: wgpu::Device,
+        weak: std::rc::Weak<Cell<bool>>,
+        seq: RefCell<crate::machine::Seq>,
+        state: RefCell<GlSyncPoll>,
+    }
+
+    fn apply(lp: &Rc<PollLoop>, effects: crate::machine::Effects<GlSyncPollEffect>) {
+        for effect in effects {
+            match effect {
+                GlSyncPollEffect::RequestAnimationFrame { attempt } => {
+                    let Some(window) = web_sys::window() else { return };
+                    let lp_cb = Rc::clone(lp);
+                    let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                        let event = match lp_cb.weak.upgrade() {
+                            Some(flag) if !flag.get() => {
+                                GlSyncPollEvent::AnimationFrame { attempt, now: Instant::now() }
+                            }
+                            _ => GlSyncPollEvent::Cancel,
+                        };
+                        let eff = lp_cb.state.borrow_mut().step(&mut lp_cb.seq.borrow_mut(), event);
+                        apply(&lp_cb, eff);
+                    });
+                    if window.request_animation_frame(cb.unchecked_ref()).is_err() {
+                        let _ = lp.state.borrow_mut().step(&mut lp.seq.borrow_mut(), GlSyncPollEvent::Cancel);
+                    }
+                }
+                GlSyncPollEffect::PollDevice { attempt } => {
+                    let device_error = lp.device.poll(wgpu::PollType::Poll).is_err();
+                    let completed = lp.weak.upgrade().is_none_or(|flag| flag.get());
+                    let eff = lp.state.borrow_mut().step(
+                        &mut lp.seq.borrow_mut(),
+                        GlSyncPollEvent::Polled {
+                            attempt,
+                            completed,
+                            device_error,
+                            now: Instant::now(),
+                        },
+                    );
+                    apply(lp, eff);
+                }
+            }
+        }
+    }
+
+    let lp = Rc::new(PollLoop {
+        device,
+        weak: Rc::downgrade(flag),
+        seq: RefCell::new(crate::machine::Seq::default()),
+        state: RefCell::new(GlSyncPoll::default()),
+    });
+    let eff = lp.state.borrow_mut().step(
+        &mut lp.seq.borrow_mut(),
+        GlSyncPollEvent::Start { deadline },
+    );
+    apply(&lp, eff);
 }
 
 /// A value moved into a callback wgpu wants `Send`. In a page that callback runs on the page's
@@ -479,4 +709,4 @@ struct PageOnly<T>(T);
 unsafe impl<T> Send for PageOnly<T> {}
 
 /// How long the GPU's hand-over frame may take to finish before the page stays on the CPU.
-pub(super) const FINISH_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const FINISH_LIMIT: Duration = super::web_math::handover_machine::FINISH_LIMIT;

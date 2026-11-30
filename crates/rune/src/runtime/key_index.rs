@@ -75,6 +75,19 @@ impl KeyIndex {
         (self.built == Some(NodesId::of(nodes, commit))).then_some(self)
     }
 
+    pub(super) fn rest(&mut self) {
+        self.built = None;
+        self.seen = None;
+        self.keys.clear();
+        self.next_key.clear();
+        self.marks.clear();
+        self.mark_chain.clear();
+        if self.keys.capacity() > 64 { self.keys.shrink_to(0); }
+        if self.next_key.capacity() > 64 { self.next_key.shrink_to(0); }
+        if self.marks.capacity() > 64 { self.marks.shrink_to(0); }
+        if self.mark_chain.capacity() > 64 { self.mark_chain.shrink_to(0); }
+    }
+
     /// The nodes changed under the same commit.
     pub(super) fn forget(&mut self) {
         self.built = None;
@@ -113,6 +126,14 @@ impl KeyIndex {
             }
             None
         }).min()
+    }
+
+    /// The nodes keyed exactly `key`, in order.
+    pub(super) fn keyed<'a>(&'a self, nodes: &'a [Node], key: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let first = self.keys.get(&hash(key)).copied().filter(|&i| i != NONE);
+        std::iter::successors(first, |&i| Some(self.next_key[i as usize]).filter(|&n| n != NONE))
+            .map(|i| i as usize)
+            .filter(move |&i| nodes[i].key.as_deref() == Some(key))
     }
 
     /// The nodes holding a highlight `selector` may pick, in order. Each still needs checking.

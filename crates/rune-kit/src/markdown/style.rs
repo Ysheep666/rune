@@ -1,6 +1,6 @@
 //! [`MarkdownStyle`]: how markdown looks, and its builders.
 
-use rune::{Icon, Spring};
+use rune::{Anim, Icon};
 
 use super::*;
 use crate::tokens::palette::tint;
@@ -15,6 +15,8 @@ pub struct MarkdownStyle {
     pub(super) accent: Color,
     pub(super) link_underline: Color,
     pub(super) code_bg: Color,
+    /// Inline code's text colour (the surrounding text's colour by default).
+    pub(super) inline_code_text: Option<Color>,
     pub(super) code_block_fill: Color,
     pub(super) code_block_border: Color,
     pub(super) quote_rule: Color,
@@ -23,6 +25,8 @@ pub struct MarkdownStyle {
     pub(super) body: TextStyle,
     /// Levels 1 to 3, then 4 and deeper.
     pub(super) headings: [TextStyle; 4],
+    /// Heading text colour for all levels (levels 1 to 3 use `text` and 4+ use `muted` by default).
+    pub(super) heading_color: Option<Color>,
     pub(super) code_block: TextStyle,
     /// Code blocks' text where the highlighter leaves it (the body text colour by default).
     pub(super) code_text: Option<Color>,
@@ -39,11 +43,18 @@ pub struct MarkdownStyle {
     pub(super) inline_code_weight: f32,
     pub(super) inline_code_pad: f32,
     pub(super) code_block_pad: [f32; 2],
+    pub(super) code_block_radius: f32,
     pub(super) list_indent: f32,
     pub(super) list_gap: f32,
     pub(super) strong_weight: f32,
+    /// Strong (`**bold**`) text colour (the surrounding text's colour by default).
+    pub(super) strong_color: Option<Color>,
     pub(super) table_outline: Option<Color>,
     pub(super) table_rule: Color,
+    pub(super) table_col_rule: Option<Color>,
+    pub(super) table_row_hover: Option<Color>,
+    pub(super) hover_motion: Option<(Anim, Anim)>,
+    pub(super) table_shrink: TableShrink,
     pub(super) table_head_fill: Color,
     pub(super) table_head_text: Color,
     pub(super) table_head_rule: Option<Color>,
@@ -60,16 +71,28 @@ pub struct MarkdownStyle {
     /// Header cell padding (x, y) when it differs from the body's.
     pub(super) table_head_pad: Option<[f32; 2]>,
     pub(super) table_full_width: bool,
+    /// Space above and below paragraphs, headings (levels 1 to 3, then 4+) and images.
+    pub(super) paragraph_margin: [f32; 2],
+    pub(super) heading_margin: [[f32; 2]; 4],
+    pub(super) image_margin: [f32; 2],
     /// Space above and below a table (collapsed with its neighbours' like CSS margins).
     pub(super) table_margin: [f32; 2],
     /// Space above and below a code block, a diff and a diagram (collapsed like `table_margin`).
     pub(super) code_margin: [f32; 2],
+    /// Space above and below a list, a quote and a rule, in that order (see `margin.rs`).
+    pub(super) block_margin: [[f32; 2]; 3],
     /// A wide table's scroll bar thumb, at rest and under the pointer (`None`: no bar).
     pub(super) table_bar: Option<[Color; 2]>,
     /// The text column's width, when the app knows it (see [`MarkdownStyle::text_width`]).
     pub(super) text_width: Option<f32>,
+    /// Maximum width of top-level prose blocks (see [`MarkdownStyle::prose_width`]).
+    pub(super) prose_width: Option<f32>,
+    /// Whether top-level blocks capped by `prose_width` stay centred in a wider column.
+    pub(super) prose_center: bool,
     /// How far a wide code block's sides fade while it scrolls sideways.
     pub(super) wide_fade: f32,
+    /// How far a wide table's sides fade while it scrolls sideways.
+    pub(super) table_fade: f32,
     /// Rasterisation scale for display math fences (`math` feature, 2.0 by default).
     pub(super) math_scale: f32,
     /// The icon before a link to a web page: its size and gap (`None`: no icon).
@@ -91,26 +114,6 @@ pub struct MarkdownStyle {
     pub(super) highlight_current_ring: Option<(Color, f32)>,
     pub(super) task: TaskPaint,
     pub(crate) diagram: DiagramPaint,
-}
-
-/// Colours, icon and motion of a GFM task list checkbox (matching [`crate::Checkbox`]).
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TaskPaint {
-    pub(super) fill_on: Color,
-    pub(super) border_on: Color,
-    pub(super) border_off: Color,
-    pub(super) fill_off: Color,
-    pub(super) hover: Color,
-    pub(super) focus_ring: Color,
-    pub(super) mark: Color,
-    pub(super) check: &'static Icon,
-    pub(super) radius: f32,
-    pub(super) motion: Spring,
-    /// The box's side, its left edge in the list's marker column, and its top below the
-    /// item's (`None`: centred on the first line).
-    pub(super) size: f32,
-    pub(super) left: f32,
-    pub(super) top: Option<f32>,
 }
 
 /// A block quote's rule and text (see [`MarkdownStyle::quote`]).
@@ -145,6 +148,10 @@ pub(super) struct TableBody {
     pub(super) shadows: Vec<rune::Shadow>,
 }
 
+/// Default and hard-ceiling item caps for Mermaid diagrams (mirroring `rune-mermaid`).
+const DEFAULT_DIAGRAM_MAX_ITEMS: usize = 400;
+const MAX_DIAGRAM_ITEMS: usize = 1_500;
+
 /// Colours and sizes diagrams draw with (see [`MarkdownStyle::diagram`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DiagramPaint {
@@ -161,6 +168,7 @@ pub(crate) struct DiagramPaint {
     pub font: TextStyle,
     pub max_width: f32,
     pub min_scale: f32,
+    pub max_items: usize,
     pub hover: Color,
     pub hover_neighbours: bool,
 }
@@ -176,6 +184,7 @@ impl MarkdownStyle {
             accent: c.text_accent,
             link_underline: k.alpha(c.text_accent, 0.4),
             code_bg: k.alpha(c.text_base, 0.08),
+            inline_code_text: None,
             code_block_fill: c.layer_01,
             code_block_border: c.border_muted,
             quote_rule: c.layer_03,
@@ -183,6 +192,7 @@ impl MarkdownStyle {
             rule: c.border_base,
             body,
             headings: [heading(17.0, 24.0), heading(15.0, 24.0), heading(13.0, 20.0), heading(13.0, 20.0)],
+            heading_color: None,
             code_block: TextStyle { size: 13.0, line_height: 20.0, ..k.ty.mono },
             code_text: None,
             plain_code_text: None,
@@ -195,11 +205,17 @@ impl MarkdownStyle {
             inline_code_weight: 400.0,
             inline_code_pad: 3.5,
             code_block_pad: [12.0, 12.0],
+            code_block_radius: 6.0,
             list_indent: 32.0,
             list_gap: 4.0,
             strong_weight: 670.0,
+            strong_color: None,
             table_outline: Some(c.border_muted),
             table_rule: c.border_muted,
+            table_col_rule: None,
+            table_row_hover: None,
+            hover_motion: k.motion.hover,
+            table_shrink: TableShrink::Proportional,
             table_head_fill: c.layer_01,
             table_head_text: c.text_base,
             table_head_rule: None,
@@ -213,11 +229,18 @@ impl MarkdownStyle {
             table_body: None,
             table_head_pad: None,
             table_full_width: false,
+            paragraph_margin: [0.0, 12.0],
+            heading_margin: [[28.0, 12.0], [24.0, 10.0], [20.0, 8.0], [20.0, 8.0]],
+            image_margin: [24.0, 24.0],
             table_margin: [12.0, 16.0],
             code_margin: [12.0, 24.0],
+            block_margin: [[8.0, 12.0], [16.0, 16.0], [32.0, 32.0]],
             table_bar: None,
             text_width: None,
+            prose_width: None,
+            prose_center: false,
             wide_fade: 12.0,
+            table_fade: 24.0,
             math_scale: 2.0,
             link_icon: None,
             diff_add: tint(c.layer_01, c.success.icon, if k.dark { 0.11 } else { 0.14 }),
@@ -246,24 +269,29 @@ impl MarkdownStyle {
                 check: k.glyph.check,
                 radius: k.radius.sm,
                 motion: k.motion.control,
+                hover_motion: k.motion.hover,
                 size: 16.0,
-                left: 8.0,
+                left: None,
                 top: None,
+                active: None,
             },
             diagram: DiagramPaint {
                 text: c.text_base,
                 muted: c.text_muted,
                 surface: c.bg_base,
                 surface_border: c.border_muted,
-                node_fill: c.layer_01,
-                node_border: k.alpha(c.text_base, 0.2),
-                line: k.alpha(c.text_base, 0.42),
-                cluster_fill: k.alpha(c.text_base, if k.dark { 0.04 } else { 0.025 }),
+                // Nodes are cards a step up from the subgraphs they sit in: lighter in dark mode,
+                // white on the grey wash in light.
+                node_fill: if k.dark { c.layer_02 } else { c.bg_base },
+                node_border: k.alpha(c.text_base, if k.dark { 0.16 } else { 0.18 }),
+                line: k.alpha(c.text_base, 0.5),
+                cluster_fill: k.alpha(c.text_base, if k.dark { 0.035 } else { 0.03 }),
                 note_fill: c.warning.bg,
                 note_border: c.warning.border,
                 font: TextStyle { size: 13.0, line_height: 18.0, ..k.ty.body },
                 max_width: 680.0,
-                min_scale: 0.6,
+                min_scale: 0.75,
+                max_items: DEFAULT_DIAGRAM_MAX_ITEMS,
                 hover: k.alpha(c.text_base, 0.9),
                 hover_neighbours: false,
             },
@@ -298,6 +326,18 @@ impl MarkdownStyle {
         self.code_bg = c;
         self
     }
+    /// Inline code's text colour (the surrounding text's colour by default); code spans inside
+    /// links and [`Markdown::code_link`] spans keep their link colour.
+    ///
+    /// ```no_run
+    /// # use rune_kit::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).inline_code_bg(k.c.text_accent.alpha(0.12)).inline_code_text(k.c.text_accent);
+    /// ```
+    pub fn inline_code_text(mut self, c: Color) -> Self {
+        self.inline_code_text = Some(c);
+        self
+    }
     pub fn code_block(mut self, fill: Color, border: Color) -> Self {
         self.code_block_fill = fill;
         self.code_block_border = border;
@@ -306,6 +346,16 @@ impl MarkdownStyle {
     /// Room (x, y) inside a code block's frame; 12 by 12 by default.
     pub fn code_block_padding(mut self, x: f32, y: f32) -> Self {
         self.code_block_pad = [x, y];
+        self
+    }
+    /// Corner radius in points of fenced code and diff cards (6 by default; 0 for square corners).
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).code_block_radius(0.0);
+    /// ```
+    pub fn code_block_radius(mut self, radius: f32) -> Self {
+        self.code_block_radius = super::table::pts(radius);
         self
     }
     /// The column a list's markers sit centred in (32 by default), and the gap between its
@@ -362,17 +412,6 @@ impl MarkdownStyle {
         self.list_nested = Some([bullets.max(0.0), numbers.max(0.0)]);
         self
     }
-    /// Task list checkboxes: `size` points square with corner `radius`, their left edge `left`
-    /// points into the marker column and their top `top` below the item's (`None`: centred on
-    /// its first line). Checked, they fill `fill_on` with a `mark` in it; unchecked, they fill
-    /// `fill_off` inside a `border_off` outline. 16 points, 8 in and centred by default.
-    #[allow(clippy::too_many_arguments)]
-    pub fn task_checkbox(mut self, size: f32, radius: f32, left: f32, top: Option<f32>, fill_on: Color, mark: Color, fill_off: Color, border_off: Color) -> Self {
-        let t = &mut self.task;
-        (t.size, t.radius, t.left, t.top) = (size.max(0.0), radius.max(0.0), left.max(0.0), top);
-        (t.fill_on, t.border_on, t.mark, t.fill_off, t.border_off) = (fill_on, fill_on, mark, fill_off, border_off);
-        self
-    }
     pub fn rule(mut self, c: Color) -> Self {
         self.rule = c;
         self
@@ -390,6 +429,18 @@ impl MarkdownStyle {
         if i == 2 {
             self.headings[3] = f;
         }
+        self
+    }
+    /// Heading text colour for all levels (levels 1 to 3 take [`Self::text`] and level 4+ take
+    /// [`Self::muted`] by default).
+    ///
+    /// ```no_run
+    /// # use rune_kit::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).heading_color(k.c.text_accent);
+    /// ```
+    pub fn heading_color(mut self, c: Color) -> Self {
+        self.heading_color = Some(c);
         self
     }
     /// Code blocks and diffs. Inline code is set in the app's mono slot, so keep this on
@@ -416,6 +467,19 @@ impl MarkdownStyle {
         self.strong_weight = w;
         self
     }
+    /// Strong (`**bold**`) text colour (the surrounding text's colour by default); links inside or
+    /// around strong spans keep their link colour, and [`Self::inline_code_text`] or
+    /// [`Markdown::code_link`] keep theirs.
+    ///
+    /// ```no_run
+    /// # use rune_kit::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).strong_weight(400.0).strong_color(k.c.text_accent);
+    /// ```
+    pub fn strong_color(mut self, c: Color) -> Self {
+        self.strong_color = Some(c);
+        self
+    }
     /// The width of the column the document lays out in, when the app knows it. With
     /// [`Markdown::scroll_wide`], tables then size their columns as a browser's automatic table
     /// layout does: in proportion to their content when it fits, between their narrowest and
@@ -425,16 +489,98 @@ impl MarkdownStyle {
         self.text_width = (points.is_finite() && points > 0.0).then_some(points);
         self
     }
+    /// Caps top-level prose blocks (paragraphs, headings, lists and quotes) at `points` wide while
+    /// code blocks, diffs, diagrams, tables, images and rules keep the full column (unless
+    /// [`Self::prose_center`] is enabled, which caps non-table top-level blocks to the measure too).
+    /// Non-finite or non-positive values clear the cap (off by default).
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).prose_width(480.0);
+    /// ```
+    pub fn prose_width(mut self, points: f32) -> Self {
+        self.prose_width = (points.is_finite() && points > 0.0).then_some(points);
+        self
+    }
+    /// Whether top-level blocks that [`Self::prose_width`] caps stay centred in the wider column
+    /// (off by default: they align to the column's start edge). Does nothing without a
+    /// `prose_width`. Under [`Self::table_full_width`]`(true)` a table narrower than the prose
+    /// width keeps the prose width, so it lines up with the paragraphs above and below; under the
+    /// default `table_full_width(false)` it is as wide as its content and centred. Either way, a
+    /// table wider than the prose width widens its columns toward the full column and breaks out
+    /// evenly on both sides, scrolling with [`Self::table_fade`] only when even its narrowest
+    /// columns do not fit. Only top-level tables centre or break out: one in a quote or list stays
+    /// at its indent, inside the measure that caps the quote or list.
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true);
+    /// ```
+    pub fn prose_center(mut self, on: bool) -> Self {
+        self.prose_center = on;
+        self
+    }
     /// How far the sides of a code block that scrolls sideways ([`Markdown::scroll_wide`]) fade
     /// out, in points: 12 by default, 0 for a hard edge as a web page's `overflow: auto` clips.
     pub fn wide_fade(mut self, points: f32) -> Self {
         self.wide_fade = if points.is_finite() { points.max(0.0) } else { 0.0 };
         self
     }
+    /// How far the sides of a table that scrolls sideways ([`Markdown::scroll_wide`] with
+    /// [`Self::text_width`]) fade out, in points: 24 by default, 0 for a hard edge as a web
+    /// page's `overflow: auto` clips. An edge fades only while the table has content hidden under
+    /// it, so a table that fits never fades.
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).table_fade(0.0);
+    /// ```
+    pub fn table_fade(mut self, points: f32) -> Self {
+        self.table_fade = if points.is_finite() { points.max(0.0) } else { 0.0 };
+        self
+    }
     /// Rasterisation pixel scale for display math fences (`math` feature): 2.0 by default; set to
     /// the window's device scale factor for 1:1 physical pixels on 1x, 1.5x and HiDPI screens.
     pub fn math_scale(mut self, scale: f32) -> Self {
         self.math_scale = if scale.is_finite() { scale.clamp(1.0, 3.0) } else { 2.0 };
+        self
+    }
+    /// The space above and below a paragraph (0 and 12 points by default), collapsed with a
+    /// neighbour's margin. List-item paragraphs keep their own spacing.
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).paragraph_margin(0.0, 8.0);
+    /// ```
+    pub fn paragraph_margin(mut self, top: f32, bottom: f32) -> Self {
+        self.paragraph_margin = [super::table::pts(top), super::table::pts(bottom)];
+        self
+    }
+    /// The space above and below heading `level` (1 to 4; level 5 and deeper share 4). Defaults
+    /// are (28, 12), (24, 10), and (20, 8) for 3+; level 3 sets 4 too, matching [`Self::heading_font`].
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).heading_margin(1, 16.0, 8.0);
+    /// ```
+    pub fn heading_margin(mut self, level: u8, top: f32, bottom: f32) -> Self {
+        let i = (level.clamp(1, 4) - 1) as usize;
+        let pair = [super::table::pts(top), super::table::pts(bottom)];
+        self.heading_margin[i] = pair;
+        if i == 2 {
+            self.heading_margin[3] = pair;
+        }
+        self
+    }
+    /// The space above and below a block image (24 and 24 points by default), collapsed with a
+    /// neighbour's margin.
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).image_margin(12.0, 12.0);
+    /// ```
+    pub fn image_margin(mut self, top: f32, bottom: f32) -> Self {
+        self.image_margin = [super::table::pts(top), super::table::pts(bottom)];
         self
     }
     /// The space above and below a code block, a diff and a diagram (12 and 24 points by
@@ -525,11 +671,22 @@ impl MarkdownStyle {
         self.diagram.max_width = points.max(120.0);
         self
     }
-    /// The least a diagram wider than [`Self::diagram_max_width`] shrinks to (0.6 by default).
+    /// The least a diagram wider than [`Self::diagram_max_width`] shrinks to (0.75 by default).
     /// Past it, the card shows the middle and its sides fade out. `0.0` always fits the whole
     /// diagram in, however small that draws it.
     pub fn diagram_min_scale(mut self, k: f32) -> Self {
         self.diagram.min_scale = k.clamp(0.0, 1.0);
+        self
+    }
+    /// Maximum parsed Mermaid items (nodes, edges, subgraphs) before a fence falls back to its
+    /// source block (400 by default, clamped to `1..=1_500`). Directives cannot raise this cap.
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).diagram_max_items(1_000);
+    /// ```
+    pub fn diagram_max_items(mut self, limit: usize) -> Self {
+        self.diagram.max_items = limit.clamp(1, MAX_DIAGRAM_ITEMS);
         self
     }
     /// What lights up while the pointer is over a flowchart or state diagram node: its edges and
@@ -586,6 +743,7 @@ impl std::hash::Hash for MarkdownStyle {
             accent,
             link_underline,
             code_bg,
+            inline_code_text,
             code_block_fill,
             code_block_border,
             quote_rule,
@@ -593,6 +751,7 @@ impl std::hash::Hash for MarkdownStyle {
             rule,
             body,
             headings,
+            heading_color,
             code_block,
             code_text,
             plain_code_text,
@@ -605,11 +764,17 @@ impl std::hash::Hash for MarkdownStyle {
             inline_code_weight,
             inline_code_pad,
             code_block_pad,
+            code_block_radius,
             list_indent,
             list_gap,
             strong_weight,
+            strong_color,
             table_outline,
             table_rule,
+            table_col_rule,
+            table_row_hover,
+            hover_motion,
+            table_shrink,
             table_head_fill,
             table_head_text,
             table_head_rule,
@@ -623,11 +788,18 @@ impl std::hash::Hash for MarkdownStyle {
             ref table_body,
             table_head_pad,
             table_full_width,
+            paragraph_margin,
+            heading_margin,
+            image_margin,
             table_margin,
             code_margin,
+            block_margin,
             table_bar,
             text_width,
+            prose_width,
+            prose_center,
             wide_fade,
+            table_fade,
             math_scale,
             link_icon,
             diff_add,
@@ -649,15 +821,15 @@ impl std::hash::Hash for MarkdownStyle {
             diagram,
         } = *self;
         (text, muted, accent, link_underline, code_bg, code_block_fill, code_block_border, quote_rule, rule).hash(state);
-        (body, headings, code_block, (code_text, plain_code_text), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
+        (body, headings, heading_color, code_block, (code_text, plain_code_text, inline_code_text, strong_color), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
         (f32_bits(quote.width), f32_bits(quote.pad), quote.text).hash(state);
-        [inline_code_scale, inline_code_weight, inline_code_pad, code_block_pad[0], code_block_pad[1], list_indent, list_gap, strong_weight, table_min_column]
+        [inline_code_scale, inline_code_weight, inline_code_pad, code_block_pad[0], code_block_pad[1], code_block_radius, list_indent, list_gap, strong_weight, table_min_column]
             .map(f32_bits)
             .hash(state);
-        (table_outline, table_rule, table_head_fill, table_head_text, table_head_rule, table_head_weight.map(f32_bits), table_tabular, table_font).hash(state);
-        ([f32_bits(table_pad[0]), f32_bits(table_pad[1])], table_flush_left, table_head_pad.map(|p| p.map(f32_bits)), table_full_width, table_margin.map(f32_bits), code_margin.map(f32_bits)).hash(state);
+        (table_outline, table_rule, table_col_rule, table_row_hover, table_shrink, table_head_fill, table_head_text, table_head_rule, table_head_weight.map(f32_bits), table_tabular, table_font).hash(state);
+        ([f32_bits(table_pad[0]), f32_bits(table_pad[1])], table_flush_left, table_head_pad.map(|p| p.map(f32_bits)), table_full_width, paragraph_margin.map(f32_bits), heading_margin.map(|m| m.map(f32_bits)), image_margin.map(f32_bits), table_margin.map(f32_bits), code_margin.map(f32_bits), block_margin.map(|m| m.map(f32_bits))).hash(state);
         table_frame.map(|TableFrame { fill, ring, pad }| (fill, ring, f32_bits(pad))).hash(state);
-        (table_bar, text_width.map(f32_bits), f32_bits(wide_fade), f32_bits(math_scale), link_icon.map(|l| l.map(f32_bits))).hash(state);
+        (table_bar, text_width.map(f32_bits), prose_width.map(f32_bits), prose_center, f32_bits(wide_fade), f32_bits(table_fade), f32_bits(math_scale), link_icon.map(|l| l.map(f32_bits))).hash(state);
         match table_body {
             None => 0u8.hash(state),
             Some(TableBody { fill, radius, shadows }) => {
@@ -678,9 +850,12 @@ impl std::hash::Hash for MarkdownStyle {
             highlight_current_ring.map(|(c, w)| (c, f32_bits(w))),
         )
             .hash(state);
-        let TaskPaint { fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, check, radius, motion, size, left, top } = task;
+        crate::tokens::kit::hash_anim_pair(hover_motion, state);
+        let TaskPaint { fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, check, radius, motion, hover_motion: task_hover_motion, size, left, top, active } = task;
         (fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, check as *const Icon as usize, f32_bits(radius), f32_bits(motion.duration), f32_bits(motion.bounce)).hash(state);
-        (f32_bits(size), f32_bits(left), top.map(f32_bits)).hash(state);
+        crate::tokens::kit::hash_anim_pair(task_hover_motion, state);
+        (f32_bits(size), left.map(f32_bits), top.map(f32_bits)).hash(state);
+        active.map(|a| (a.mark, a.ink, a.fill, a.border)).hash(state);
         let DiagramPaint {
             text,
             muted,
@@ -695,10 +870,11 @@ impl std::hash::Hash for MarkdownStyle {
             font,
             max_width,
             min_scale,
+            max_items,
             hover,
             hover_neighbours,
         } = diagram;
         (text, muted, surface, surface_border, node_fill, node_border, line, cluster_fill, note_fill, note_border).hash(state);
-        (font, f32_bits(max_width), f32_bits(min_scale), hover, hover_neighbours).hash(state);
+        (font, f32_bits(max_width), f32_bits(min_scale), max_items, hover, hover_neighbours).hash(state);
     }
 }

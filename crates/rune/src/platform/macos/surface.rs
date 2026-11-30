@@ -15,34 +15,230 @@ pub(crate) fn present_with_transaction(surface: &wgpu::Surface, on: bool) {
     crate::gpu::with_layer(surface, |layer| unsafe { let _: () = msg_send![layer, setPresentsWithTransaction: Bool::new(on)]; });
 }
 
+/// A first frame drawn before AppKit has finished launching (the first window is made in
+/// `applicationWillFinishLaunching:`): Core Animation's transaction, which holds the window's
+/// layers and the drawable presented in it, goes to the window server now. The run loop turn
+/// that would commit it comes only after AppKit's own launch work.
+pub(crate) fn flush_while_launching() {
+    if !launching() { return; }
+    // SAFETY: a class method on the main thread.
+    unsafe {
+        if let Some(transaction) = objc2::runtime::AnyClass::get(c"CATransaction") {
+            let _: () = msg_send![transaction, flush];
+            crate::marks::mark("frame.first.flushed");
+        }
+    }
+}
+
+/// Whether AppKit is still launching the app (`applicationDidFinishLaunching:` hasn't come).
+/// Until then it reports nothing of a window made in `applicationWillFinishLaunching:`: not
+/// that it is on screen, and no change of that.
+pub(crate) fn launching() -> bool {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LAUNCHED: AtomicBool = AtomicBool::new(false);
+    if LAUNCHED.load(Ordering::Relaxed) { return false; }
+    // SAFETY: a class method and a property read.
+    let launched = unsafe {
+        let Some(running) = AnyClass::get(c"NSRunningApplication") else { return false };
+        let current: *const AnyObject = msg_send![running, currentApplication];
+        if current.is_null() { return false; }
+        let launched: Bool = msg_send![current, isFinishedLaunching];
+        launched.as_bool()
+    };
+    if launched { LAUNCHED.store(true, Ordering::Relaxed); }
+    !launched
+}
+
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
     static kCAGravityTopLeft: &'static objc2::runtime::AnyObject;
+    static kCAGravityTop: &'static objc2::runtime::AnyObject;
+    static kCAGravityTopRight: &'static objc2::runtime::AnyObject;
+    static kCAGravityLeft: &'static objc2::runtime::AnyObject;
+    static kCAGravityCenter: &'static objc2::runtime::AnyObject;
+    static kCAGravityRight: &'static objc2::runtime::AnyObject;
     static kCAGravityBottomLeft: &'static objc2::runtime::AnyObject;
+    static kCAGravityBottom: &'static objc2::runtime::AnyObject;
+    static kCAGravityBottomRight: &'static objc2::runtime::AnyObject;
 }
 
-/// The gravity that keeps a layer's contents at the window's top left. Core Animation names its
-/// gravities for unflipped contents; under a flipped view (winit's is) "bottom" is the top.
-fn top_left_gravity(contents_flipped: bool) -> &'static objc2::runtime::AnyObject {
+/// The gravity that keeps a layer's contents pinned to `anchor` when its bounds change. Core
+/// Animation names its gravities for unflipped contents; under a flipped view (winit's is)
+/// vertical top and bottom swap.
+fn anchor_gravity(anchor: crate::ResizeAnchor, contents_flipped: bool) -> &'static objc2::runtime::AnyObject {
+    use crate::ResizeAnchor::*;
     // SAFETY: QuartzCore's constant strings.
-    unsafe { if contents_flipped { kCAGravityBottomLeft } else { kCAGravityTopLeft } }
+    unsafe {
+        match (anchor, contents_flipped) {
+            (TopLeft, false) | (BottomLeft, true) => kCAGravityTopLeft,
+            (Top, false) | (Bottom, true) => kCAGravityTop,
+            (TopRight, false) | (BottomRight, true) => kCAGravityTopRight,
+            (Left, _) => kCAGravityLeft,
+            (Center, _) => kCAGravityCenter,
+            (Right, _) => kCAGravityRight,
+            (BottomLeft, false) | (TopLeft, true) => kCAGravityBottomLeft,
+            (Bottom, false) | (Top, true) => kCAGravityBottom,
+            (BottomRight, false) | (TopRight, true) => kCAGravityBottomRight,
+        }
+    }
 }
 
-/// Pins the Metal layer's contents to the window's top left at their own size. A drawable that
-/// doesn't match the layer yet (a frame that isn't drawn in time for a resize) is clipped or
-/// leaves a strip, rather than stretched to the new size and snapped back a frame later.
-/// Also tags the contents sRGB, as AppKit's own drawing is, so the compositor colour-matches
-/// them to the display (untagged, a wide-gamut display shows them oversaturated). Either
-/// surface format holds sRGB-encoded values; wgpu's reconfigures keep the tag.
-pub(crate) fn pin_contents_top_left(surface: &wgpu::Surface) {
+/// Small seam over `NSWindow` so unit tests verify `NSWindow.colorSpace` wiring without
+/// opening a native window.
+pub(super) trait ColorSpaceTarget {
+    fn set_color_space(&self, color_space: Option<&objc2_app_kit::NSColorSpace>);
+}
+
+impl ColorSpaceTarget for NSWindow {
+    fn set_color_space(&self, color_space: Option<&objc2_app_kit::NSColorSpace>) {
+        self.setColorSpace(color_space);
+    }
+}
+
+pub(super) fn apply_window_color_space_to(
+    target: &impl ColorSpaceTarget,
+    color_space: crate::MacColorSpace,
+    wide_color: bool,
+) {
+    if wide_color {
+        target.set_color_space(Some(&objc2_app_kit::NSColorSpace::extendedSRGBColorSpace()));
+        return;
+    }
+    match color_space {
+        crate::MacColorSpace::Srgb => {
+            target.set_color_space(Some(&objc2_app_kit::NSColorSpace::sRGBColorSpace()));
+        }
+        crate::MacColorSpace::Unmanaged => {
+            target.set_color_space(None);
+        }
+    }
+}
+
+/// Applies `color_space` (or `extendedSRGBColorSpace` when `wide_color` is set) to an
+/// `NSWindow` or adopted `NSPanel`: `Srgb` sets `NSColorSpace.sRGBColorSpace` (which
+/// colour-manages an untagged `CAMetalLayer`, covering wgpu-backed windows and overlay panels),
+/// `Unmanaged` clears it to `nil`, and `wide_color` uses `NSColorSpace.extendedSRGBColorSpace`.
+pub(crate) fn apply_window_color_space(
+    window: &NSWindow,
+    color_space: crate::MacColorSpace,
+    wide_color: bool,
+) {
+    apply_window_color_space_to(window, color_space, wide_color);
+}
+
+/// Pins the Metal layer's contents to the window's top left at their own size, disables Core
+/// Animation's implicit animations on its scale and geometry, and sets `CAMetalLayer.colorspace`
+/// for `color_space`.
+///
+/// A drawable that doesn't match the layer yet (a frame that isn't drawn in time for a resize)
+/// is clipped or leaves a strip, rather than stretched to the new size and snapped back a frame
+/// later. Disabling implicit actions through `actions` stops `raw-window-metal`'s KVO updates to
+/// `contentsScale` and `bounds`/`position` on the sublayer from running Core Animation's 0.25 s
+/// ease when a window crosses between displays of different scales, without touching `delegate`
+/// (which `layer_occluded` and wgpu's occlusion check walk to find the hosting `NSView`). Tagging
+/// `kCGColorSpaceSRGB` for `MacColorSpace::Srgb` matches AppKit's own drawing so wide-gamut
+/// displays don't oversaturate the contents, while `MacColorSpace::Unmanaged` clears the layer tag
+/// to `nil`. Rune's native Metal backend preserves the layer's colorspace across reconfigures;
+/// wgpu-hal resets it to `nil`, where `NSWindow.colorSpace` (`apply_window_color_space`) keeps
+/// sRGB windows managed and unmanaged windows raw.
+pub(crate) fn pin_contents_top_left(
+    surface: &wgpu::Surface,
+    color_space: crate::MacColorSpace,
+    wide_color: bool,
+) {
+    pin_contents(surface, color_space, wide_color, crate::ResizeAnchor::TopLeft);
+}
+
+/// Updates `CAMetalLayer.contentsGravity` on a live surface to match `anchor`.
+pub(crate) fn set_contents_gravity(surface: &wgpu::Surface, anchor: crate::ResizeAnchor) {
     use objc2::runtime::Bool;
-    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
-    // SAFETY: a live CAMetalLayer, on the main thread, under wgpu's lock.
+    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
     crate::gpu::with_layer(surface, |layer| unsafe {
         let flipped: Bool = msg_send![layer, contentsAreFlipped];
-        let _: () = msg_send![layer, setContentsGravity: top_left_gravity(flipped.as_bool())];
-        let Some(srgb) = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) else { return };
-        let _: () = msg_send![layer, setColorspace: &*srgb];
+        let _: () = msg_send![layer, setContentsGravity: anchor_gravity(anchor, flipped.as_bool())];
+    });
+}
+
+/// Like [`pin_contents_top_left`], pinning the layer's contents to `anchor` so an unresized
+/// drawable stays anchored to the fixed edge while the opposite edge moves.
+pub(crate) fn pin_contents(
+    surface: &wgpu::Surface,
+    color_space: crate::MacColorSpace,
+    wide_color: bool,
+    anchor: crate::ResizeAnchor,
+) {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceSRGB};
+    use objc2_foundation::{NSDictionary, NSString, ns_string};
+    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock;
+    // `+[NSNull null]` returns the process-lifetime `NSNull` singleton.
+    crate::gpu::with_layer(surface, |layer| unsafe {
+        let flipped: Bool = msg_send![layer, contentsAreFlipped];
+        let _: () = msg_send![layer, setContentsGravity: anchor_gravity(anchor, flipped.as_bool())];
+        if let Some(null_cls) = AnyClass::get(c"NSNull") {
+            let null: *const AnyObject = msg_send![null_cls, null];
+            if let Some(null) = null.as_ref() {
+                let keys: [&NSString; 5] = [
+                    ns_string!("contentsScale"),
+                    ns_string!("bounds"),
+                    ns_string!("position"),
+                    ns_string!("contents"),
+                    ns_string!("contentsGravity"),
+                ];
+                let actions = NSDictionary::from_slices(&keys, &[null; 5]);
+                let _: () = msg_send![layer, setActions: &*actions];
+            }
+        }
+        if wide_color {
+            let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: Bool::new(true)];
+            if let Some(ext) = CGColorSpace::with_name(Some(kCGColorSpaceExtendedLinearSRGB)) {
+                let _: () = msg_send![layer, setColorspace: &*ext];
+            }
+            return;
+        }
+        match color_space {
+            crate::MacColorSpace::Srgb => {
+                if let Some(srgb) = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) {
+                    let _: () = msg_send![layer, setColorspace: &*srgb];
+                }
+            }
+            crate::MacColorSpace::Unmanaged => {
+                let nil: *const CGColorSpace = std::ptr::null();
+                let _: () = msg_send![layer, setColorspace: nil];
+            }
+        }
+    });
+}
+
+/// Sets `CAMetalLayer.drawableSize` to `(width, height)` (clamped to at least 1×1) on either
+/// Rune's native Metal backend or wgpu's Metal backend.
+///
+/// Shrinking to `1×1` while a window or overlay is hidden lets Core Animation release unused
+/// full-size drawables from the layer's pool while keeping any currently displayed surface intact;
+/// restoring `(config.width, config.height)` before the next show or draw keeps acquired
+/// drawables aligned with the surface configuration.
+pub(crate) fn set_drawable_size(surface: &wgpu::Surface<'_>, width: u32, height: u32) {
+    use objc2_core_foundation::CGSize;
+    let size = CGSize::new(f64::from(width.max(1)), f64::from(height.max(1)));
+    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+    crate::gpu::with_layer(surface, |layer| unsafe {
+        let _: () = msg_send![layer, setDrawableSize: size];
+    });
+}
+
+/// Matches the Metal layer's `contentsScale` to `scale` right away, closing the gap between a
+/// display-crossing `Moved`/`ScaleFactorChanged` surface resize and AppKit updating the backing
+/// view's root layer.
+pub(crate) fn sync_contents_scale(surface: &wgpu::Surface, scale: f32) {
+    let scale = f64::from(scale);
+    if !(scale.is_finite() && scale > 0.0) { return; }
+    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+    crate::gpu::with_layer(surface, |layer| unsafe {
+        let current: f64 = msg_send![layer, contentsScale];
+        if (current - scale).abs() > f64::EPSILON {
+            let _: () = msg_send![layer, setContentsScale: scale];
+        }
     });
 }
 
@@ -62,20 +258,24 @@ pub(crate) fn surface_occluded(surface: &wgpu::Surface<'_>) -> bool {
     crate::gpu::with_layer(surface, |layer| unsafe { layer_occluded(layer) }).unwrap_or(false)
 }
 
-/// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`.
+/// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`, except that a
+/// delegate without a `window` (not a view) is passed over rather than sent one, and a window
+/// without an `occlusionState` reads as on screen.
 ///
 /// # Safety
 /// `layer` is a CALayer.
 pub(crate) unsafe fn layer_occluded(layer: &objc2::runtime::AnyObject) -> bool {
     use objc2::runtime::AnyObject;
     let mut current: *const AnyObject = layer;
-    // SAFETY: CALayer and NSView property reads; each pointer is live while its layer is.
+    // SAFETY: CALayer and NSView property reads, each sent only to an object that responds to it;
+    // each pointer is live while its layer is.
     unsafe {
         while let Some(layer) = current.as_ref() {
             let delegate: *const AnyObject = msg_send![layer, delegate];
-            if let Some(delegate) = delegate.as_ref() {
+            if let Some(delegate) = delegate.as_ref() && responds(delegate, objc2::sel!(window)) {
                 let window: *const AnyObject = msg_send![delegate, window];
                 let Some(window) = window.as_ref() else { return false };
+                if !responds(window, objc2::sel!(occlusionState)) { return false }
                 let state: usize = msg_send![window, occlusionState];
                 return state & OCCLUSION_VISIBLE == 0;
             }
@@ -83,6 +283,13 @@ pub(crate) unsafe fn layer_occluded(layer: &objc2::runtime::AnyObject) -> bool {
         }
     }
     false
+}
+
+/// Whether `object` answers `selector`, so sending it can't raise an unrecognized-selector
+/// exception.
+fn responds(object: &objc2::runtime::AnyObject, selector: objc2::runtime::Sel) -> bool {
+    // SAFETY: every object a layer tree hands out is an NSObject, which answers `respondsToSelector:`.
+    unsafe { msg_send![object, respondsToSelector: selector] }
 }
 
 const OCCLUSION_VISIBLE: usize = 1 << 1;

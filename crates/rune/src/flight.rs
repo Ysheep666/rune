@@ -14,7 +14,7 @@ impl Tx {
     /// path such as `"msg-42/body"`: the `body` text whose nearest keyed ancestor is `msg-42`,
     /// so every row can reuse the same local keys.
     pub fn fly_text(&mut self, source: impl Into<String>, destination: impl Into<String>) {
-        self.text_flights.push((source.into(), destination.into()));
+        self.cold_mut().text_flights.push((source.into(), destination.into()));
     }
 
     /// Launch an element that mounts in this commit from where another element's text shows,
@@ -26,7 +26,7 @@ impl Tx {
     /// work as in [`Tx::fly_text`]. Under Reduce Motion, or when the destination was already
     /// mounted, it does nothing.
     pub fn launch(&mut self, source: impl Into<String>, destination: impl Into<String>) {
-        self.launches.push((source.into(), destination.into()));
+        self.cold_mut().launches.push((source.into(), destination.into()));
     }
 
     /// The `El::matched` flights this change starts draw outside every clip until they land, as
@@ -34,7 +34,7 @@ impl Tx {
     /// move between parts of the window that clip them, as tabs moving from a titlebar's strip
     /// into a sidebar that opens as they land, where a clip would hide them for most of the way.
     pub fn unclipped_flights(&mut self) {
-        self.unclipped_flights = true;
+        self.cold_mut().unclipped_flights = true;
     }
 }
 
@@ -104,9 +104,9 @@ pub(crate) fn selects(selector: &str, path: &str, key: Option<&str>) -> bool {
     let Some(key) = key else { return false };
     if selector == key { return true; }
     let Some(scope) = selector.strip_suffix(key).and_then(|s| s.strip_suffix('/')) else { return false };
-    let Some(above) = path.strip_suffix(key).and_then(|s| s.strip_suffix('/')) else { return false };
-    let mut keyed = above.rsplit('/').filter(|seg| !seg.starts_with('#'));
-    scope.rsplit('/').all(|seg| keyed.next() == Some(seg))
+    let Some((above, own)) = path.rsplit_once('/') else { return false };
+    crate::runtime::element_path::segment_matches_key(own, key)
+        && crate::runtime::element_path::keyed_suffix_matches(above, scope)
 }
 
 /// Whether `selector` names a highlight keyed `key` in the text at `path`: [`selects`] for
@@ -114,8 +114,7 @@ pub(crate) fn selects(selector: &str, path: &str, key: Option<&str>) -> bool {
 pub(crate) fn selects_under(selector: &str, path: &str, key: &str) -> bool {
     if selector == key { return true; }
     let Some(scope) = selector.strip_suffix(key).and_then(|s| s.strip_suffix('/')) else { return false };
-    let mut keyed = path.rsplit('/').filter(|seg| !seg.starts_with('#'));
-    scope.rsplit('/').all(|seg| keyed.next() == Some(seg))
+    crate::runtime::element_path::keyed_suffix_matches(path, scope)
 }
 
 /// Transform glyph geometry without changing its atlas footprint. Clip edges share the same

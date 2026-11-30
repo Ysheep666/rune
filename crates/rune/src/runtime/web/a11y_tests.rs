@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
 
+#[path = "a11y_roles_tests.rs"]
+mod roles;
+
 #[test]
 fn mirrors_headings_inline_links_and_buttons_and_skips_idle_frames() {
     fn view(open: &(bool, usize), _: &mut Cx<(bool, usize)>) -> El {
@@ -47,6 +50,75 @@ fn mirrors_headings_inline_links_and_buttons_and_skips_idle_frames() {
     assert_eq!(rt.state.1, 1);
 }
 
+#[test]
+fn inline_link_help_mirrors_as_description_on_runs_and_focus_proxy() {
+    use crate::{Key, KeyEvent, Mods};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let key_help = format!("Open{}Enter", crate::el::HELP_KEY);
+        let body = crate::rich("Open Local app Dup Blank Docs Shortcuts", vec![])
+            .key("links")
+            .font(crate::tok::type_::BODY)
+            .link(crate::Link::new(5..14, "http://localhost:8123/").help("This address opens on your device."))
+            .link(crate::Link::new(15..18, "https://example.com/dup").help("Dup"))
+            .link(crate::Link::new(19..24, "https://example.com/blank").help("   "))
+            .link(crate::Link::new(25..29, "https://example.com/docs"))
+            .link(crate::Link::new(30..39, "/keys").help(key_help))
+            .on_link(|_: &mut (), _, _| {});
+        crate::col().w_full().child(body)
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 200.0), Env::default());
+    rt.frame(0.0);
+
+    let items = rt.web_a11y_items();
+    let item_links: Vec<_> = items[0].runs.iter().filter(|r| r.href.is_some()).collect();
+    assert_eq!(item_links.len(), 5);
+    assert_eq!(item_links[0].description.as_deref(), Some("This address opens on your device."));
+    assert_eq!(item_links[1].description, None);
+    assert_eq!(item_links[2].description, None);
+    assert_eq!(item_links[3].description, None);
+    assert_eq!(item_links[4].description.as_deref(), Some("Open Enter"));
+
+    let json_items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let runs = json_items[0]["u"].as_array().expect("inline link runs");
+    let link_runs: Vec<_> = runs.iter().filter(|r| r.get("h").is_some()).collect();
+    assert_eq!(link_runs.len(), 5);
+    assert_eq!(link_runs[0]["t"], "Local app");
+    assert_eq!(link_runs[0]["h"], "http://localhost:8123/");
+    assert_eq!(link_runs[0]["d"], "This address opens on your device.");
+    assert_eq!(link_runs[1]["t"], "Dup");
+    assert_eq!(link_runs[1].get("d"), None, "exact duplicate of link label must be omitted");
+    assert_eq!(link_runs[2]["t"], "Blank");
+    assert_eq!(link_runs[2].get("d"), None, "whitespace-only help must be omitted");
+    assert_eq!(link_runs[3]["t"], "Docs");
+    assert_eq!(link_runs[3].get("d"), None, "link without help has no description");
+    assert_eq!(link_runs[4]["t"], "Shortcuts");
+    assert_eq!(link_runs[4]["h"], "/keys");
+    assert_eq!(link_runs[4]["d"], "Open Enter");
+
+    // Web focus proxy exposes the focused inline link's role, label, and help description,
+    // and updates as Tab moves between links in the same text node.
+    let mut mirror = A11yMirror::default();
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    let f0: serde_json::Value = serde_json::from_str(
+        rt.core().web_a11y_focus(&mut mirror).expect("focus proxy update for link 0"),
+    ).unwrap();
+    assert_eq!(f0["o"], "link");
+    assert_eq!(f0["t"], "Local app");
+    assert_eq!(f0["d"], "This address opens on your device.");
+
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    let f1: serde_json::Value = serde_json::from_str(
+        rt.core().web_a11y_focus(&mut mirror).expect("focus proxy update for link 1"),
+    ).unwrap();
+    assert_eq!(f1["o"], "link");
+    assert_eq!(f1["t"], "Dup");
+    assert_eq!(f1.get("d"), None);
+}
+
 fn page(_: &(), _: &mut Cx<()>) -> El {
     crate::col().w_full().role("main")
         .child(crate::col().key("intro").role("region").label("Intro").w_full().h(400.0)
@@ -83,7 +155,7 @@ fn a_page_mirrors_landmarks_ids_links_and_images_in_document_coordinates() {
     assert_eq!(items[4].rect[1], 400.0, "rects are in the document, whatever the scroll");
 
     let font = items[3].font.as_ref().expect("text in a page carries its font");
-    assert_eq!((font.family.as_str(), font.align), ("sans", "left"));
+    assert_eq!((font.family.as_str(), font.align), ("sans", "start"));
     assert!(items[3].selectable);
     assert!(items[2].selectable, "a page's plain text selects without asking");
     assert_eq!(items[3].rect[0], 4.0, "selectable text sits at its text box, inside the padding");
@@ -337,4 +409,102 @@ fn rtl_horizontal_scroller_mirror_undoes_rtl_shift() {
     assert!((rt.scroll.scrolls[&strip].x.offset - 80.0).abs() < 0.5, "RTL horizontal scroll moved offset");
     let x1 = rt.web_a11y_items().into_iter().find(|it| it.text == "مرحبا").unwrap().rect[0];
     assert!((x1 - x0).abs() < 0.2, "mirror rect must stay in scroller content coordinates across RTL scroll: {x0} -> {x1}");
+}
+
+#[test]
+fn a11y_mirror_strips_unsafe_hrefs_and_sanitizes_named_fonts() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let bad_urls = [
+            ("bad-js", "javascript:alert(1)"),
+            ("bad-js-case", "JaVaScRiPt:alert(1)"),
+            ("bad-js-ws", "  \tjavascript:alert(1)"),
+            ("bad-js-ctrl", "\x01javascript:alert(1)"),
+            ("bad-data", "data:text/html,<script>alert(1)</script>"),
+            ("bad-data-b64", "DaTa:text/plain;base64,SGk="),
+            ("bad-vbs", "VbScript:msgbox(1)"),
+            ("bad-proto", "//evil.example/x"),
+            ("bad-ctrl-rel", "\x00/docs"),
+        ];
+        let good_urls = [
+            ("good-http", "http://example.com/a"),
+            ("good-https", "  HTTPS://example.com/b  "),
+            ("good-mail", "MAILTO:a@example.com"),
+            ("good-abs", "/docs"),
+            ("good-frag", "#install"),
+            ("good-rel", "notes/42"),
+        ];
+        let mut root = crate::col().w_full().role("main");
+        for (k, u) in bad_urls {
+            root = root.child(crate::row().key(k).href(u).child(crate::text(k).font(crate::tok::type_::BODY)));
+        }
+        for (k, u) in good_urls {
+            root = root.child(crate::row().key(k).href(u).child(crate::text(k).font(crate::tok::type_::BODY)));
+        }
+        let mut inline_bad = crate::rich("a b c d e f", vec![]).key("inline-bad").font(crate::tok::type_::BODY);
+        inline_bad = inline_bad
+            .link(crate::Link::new(0..1, "javascript:alert(1)"))
+            .link(crate::Link::new(2..3, "data:text/html,hi"))
+            .link(crate::Link::new(4..5, "VbScript:1"))
+            .link(crate::Link::new(6..7, " \tJaVaScRiPt:1"))
+            .link(crate::Link::new(8..9, "\x01javascript:1"))
+            .link(crate::Link::new(10..11, "//evil.example/x"));
+        let mut inline_good = crate::rich("one two three four five", vec![]).key("inline-good").font(crate::tok::type_::BODY);
+        inline_good = inline_good
+            .link(crate::Link::new(0..3, "http://example.com/1"))
+            .link(crate::Link::new(4..7, "HTTPS://example.com/2"))
+            .link(crate::Link::new(8..13, "mailto:a@example.com"))
+            .link(crate::Link::new(14..18, "/guide"))
+            .link(crate::Link::new(19..23, "#top"));
+        let mut bad_font = crate::tok::type_::BODY;
+        bad_font.family = crate::tok::Family::Named("Bad\";\\}\n</style><script>");
+        let mut good_font = crate::tok::type_::BODY;
+        good_font.family = crate::tok::Family::Named("Inter");
+        root.child(inline_bad)
+            .child(inline_good)
+            .child(crate::text("bad font").key("bad-font").font(bad_font))
+            .child(crate::text("good font").key("good-font").font(good_font))
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 600.0), Env::default());
+    rt.frame(0.0);
+    let items = rt.web_a11y_items();
+    let json = rt.a11y_json();
+    let lower = json.to_ascii_lowercase();
+    for forbidden in ["javascript:", "data:", "vbscript:", "//evil.example"] {
+        assert!(!lower.contains(forbidden), "a11y JSON leaked {forbidden}: {json}");
+    }
+    let links: Vec<(&str, &str)> = items.iter()
+        .filter(|i| i.kind == "link")
+        .map(|i| (i.text.as_str(), i.href.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(links, [
+        ("good-http", "http://example.com/a"),
+        ("good-https", "https://example.com/b"),
+        ("good-mail", "mailto:a@example.com"),
+        ("good-abs", "/docs"),
+        ("good-frag", "#install"),
+        ("good-rel", "notes/42"),
+    ]);
+    assert!(!items.iter().any(|i| i.kind == "button"), "refused hrefs must not become buttons");
+    assert!(items.iter().any(|i| i.kind == "text" && i.text == "bad-js"), "refused link label still mirrors as text");
+
+    let ibad = items.iter().find(|i| i.path.ends_with("inline-bad")).expect("inline-bad");
+    assert!(ibad.runs.is_empty(), "refused inline links collapse to plain text: {:?}", ibad.runs);
+    assert_eq!(ibad.text, "a b c d e f");
+
+    let igood = items.iter().find(|i| i.path.ends_with("inline-good")).expect("inline-good");
+    let run_hrefs: Vec<Option<&str>> = igood.runs.iter().filter_map(|r| r.href.as_deref().map(Some)).collect();
+    assert_eq!(run_hrefs, [
+        Some("http://example.com/1"),
+        Some("https://example.com/2"),
+        Some("mailto:a@example.com"),
+        Some("/guide"),
+        Some("#top"),
+    ]);
+
+    let bf = items.iter().find(|i| i.text == "bad font").unwrap().font.as_ref().unwrap();
+    assert!(!bf.family.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\' | ';' | '{' | '}' | '<' | '>')),
+        "named font must be sanitized: {:?}", bf.family);
+    let gf = items.iter().find(|i| i.text == "good font").unwrap().font.as_ref().unwrap();
+    assert_eq!(gf.family, "Inter");
 }

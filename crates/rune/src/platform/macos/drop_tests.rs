@@ -1,55 +1,12 @@
 #![allow(unsafe_code)]
 
 use super::*;
+use crate::platform::macos::test_pasteboard::{self, Board};
 use objc2_foundation::NSData;
-
-/// Whether this session has a pasteboard server. A headless or SSH-only session (no window
-/// server) has none, and `pasteboardWithUniqueName` returns nil there, so the round-trip
-/// tests skip with a note instead of panicking.
-fn pasteboard_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let probe = std::panic::catch_unwind(|| {
-            // SAFETY: probes whether the session's pasteboard server accepts a temporary unique
-            // pasteboard and releases it before returning.
-            unsafe {
-                let pb: Option<Retained<NSPasteboard>> = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
-                let Some(pb) = pb else { return false };
-                pb.clearContents();
-                let item = NSPasteboardItem::new();
-                let kind = NSString::from_str("public.utf8-plain-text");
-                let ok = item.setString_forType(&NSString::from_str("probe"), &kind)
-                    && pb.writeObjects(&NSArray::from_retained_slice(&[objc2::runtime::ProtocolObject::from_retained(item)]))
-                    && pb.stringForType(&kind).is_some_and(|s| s.to_string() == "probe");
-                let () = msg_send![&*pb, releaseGlobally];
-                ok
-            }
-        });
-        let ok = probe.unwrap_or(false);
-        if !ok { eprintln!("macos_drop: no pasteboard in this session (headless?); skipping pasteboard round-trip tests"); }
-        ok
-    })
-}
-
-/// A private pasteboard, released when dropped.
-struct Board(Retained<NSPasteboard>);
-
-impl Drop for Board {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a private pasteboard created via `pasteboardWithUniqueName` and released once on drop.
-        unsafe { msg_send![&*self.0, releaseGlobally] }
-    }
-}
-
-impl std::ops::Deref for Board {
-    type Target = NSPasteboard;
-    fn deref(&self) -> &NSPasteboard { &self.0 }
-}
 
 /// A private pasteboard holding `items`, or None without a pasteboard.
 fn board(items: &[&[(&str, &[u8])]]) -> Option<Board> {
-    if !pasteboard_available() { return None; }
-    let pb = Board(NSPasteboard::pasteboardWithUniqueName());
+    let pb = test_pasteboard::unique()?;
     pb.clearContents();
     let items: Vec<Retained<NSPasteboardItem>> = items.iter().map(|types| {
         let item = NSPasteboardItem::new();
@@ -137,6 +94,29 @@ fn text_alone_gives_nothing() {
 }
 
 #[test]
+fn parallel_boards_do_not_collide() {
+    if !test_pasteboard::available() { return; }
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 20;
+    for round in 0..ROUNDS {
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        std::thread::scope(|scope| {
+            for slot in 0..THREADS {
+                let start = start.clone();
+                scope.spawn(move || {
+                    let path = format!("/tmp/drop-test-{round}-{slot}.txt");
+                    let url = format!("file://{path}");
+                    start.wait();
+                    let pb = board(&[&[(FILE_URL, url.as_bytes())]]).expect("pasteboard available");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    assert_eq!(found(&pb), [Item::File(PathBuf::from(path))]);
+                });
+            }
+        });
+    }
+}
+
+#[test]
 fn images_are_written_named_for_their_url() {
     let Some(pb) = board(&[&[("public.png", &png())], &[("public.png", &png())], &[("public.url", b"https://e.com/img/kitten.jpg?w=2"), ("public.png", &png())]]) else { return };
     let dir = drop_dir().unwrap();
@@ -145,7 +125,8 @@ fn images_are_written_named_for_their_url() {
     let paths: Vec<PathBuf> = entries.iter().filter_map(|(item, f)| match f {
         Item::Image(k, e) => {
             // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
-            unsafe { write_image(item, k, e, &dir) }
+            let staged = unsafe { stage_image(item, k, e) }?;
+            write_staged_image_with(&staged, || Some(dir.as_path()))
         }
         _ => None,
     }).collect();
@@ -153,6 +134,129 @@ fn images_are_written_named_for_their_url() {
     assert_eq!(names, ["Image.png", "Image 2.png", "kitten.png"]);
     assert_eq!(std::fs::read(&paths[0]).unwrap(), png());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn staged_image_drop_offloads_dir_transcode_and_write_off_calling_thread() {
+    use objc2_app_kit::NSBitmapImageRep;
+    use std::sync::mpsc;
+
+    // Encode a valid 2x1 TIFF to verify off-thread TIFF -> PNG transcoding as well as raw PNG.
+    let png_bytes = png();
+    let tiff_bytes = autoreleasepool(|_| {
+        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png_bytes))
+            .expect("NSBitmapImageRep from test PNG");
+        let tiff = rep.TIFFRepresentation().expect("TIFFRepresentation");
+        // SAFETY: `tiff` is retained for this closure and not mutated while borrowed.
+        unsafe { tiff.as_bytes_unchecked() }.to_vec()
+    });
+    let Some(pb) = board(&[
+        &[(FILE_URL, b"file:///tmp/first.txt")],
+        &[("public.url", b"https://e.com/img/photo.tiff"), ("public.tiff", &tiff_bytes)],
+        &[("public.png", &png_bytes)],
+        &[(FILE_URL, b"file:///tmp/last.txt")],
+    ]) else { return };
+
+    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
+    let raw_items = unsafe { items(&pb) };
+    let staged: Vec<StagedEntry> = raw_items.iter().filter_map(|(item, found)| match found {
+        Item::File(path) => Some(StagedEntry::File(path.clone())),
+        Item::Image(k, e) => {
+            // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
+            unsafe { stage_image(item, k, e) }.map(StagedEntry::Image)
+        }
+        Item::Promise(_) => None,
+    }).collect();
+    assert_eq!(staged.len(), 4);
+
+    let caller_thread = std::thread::current().id();
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_image_drop_with(staged, (12.0, 34.0), move |step| {
+        tx.send((std::thread::current().id(), step)).ok();
+    }));
+
+    let (worker_thread, step) = rx.recv().expect("background drop delivers");
+    assert_ne!(worker_thread, caller_thread, "image dir/transcode/write must run off the caller thread");
+    let FileStep::Drop(paths, at) = step else { panic!("expected FileStep::Drop, got {step:?}") };
+    assert_eq!(at, Some((12.0, 34.0)));
+    assert_eq!(paths.len(), 4);
+    assert_eq!(paths[0], PathBuf::from("/tmp/first.txt"));
+    assert_eq!(paths[1].file_name().unwrap(), "photo.png");
+    assert!(std::fs::read(&paths[1]).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(paths[2].file_name().unwrap(), "Image.png");
+    assert_eq!(std::fs::read(&paths[2]).unwrap(), png_bytes);
+    assert_eq!(paths[3], PathBuf::from("/tmp/last.txt"));
+
+    // Both written images share one drop directory; clean it up.
+    assert_eq!(paths[1].parent(), paths[2].parent());
+    if let Some(dir) = paths[1].parent() {
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[test]
+fn corrupt_tiff_only_drop_leaves_without_creating_temp_dir_and_preserves_sibling_files() {
+    use std::sync::mpsc;
+
+    let bad_tiff = StagedImage {
+        kind: "public.tiff",
+        ext: "png",
+        stem: "broken".into(),
+        bytes: b"not a valid tiff".to_vec(),
+    };
+    let mut created_dir = false;
+    assert_eq!(
+        write_staged_image_with(&bad_tiff, || -> Option<&Path> {
+            created_dir = true;
+            None
+        }),
+        None,
+    );
+    assert!(!created_dir, "corrupt TIFF must fail before creating a temp directory");
+
+    // Corrupt TIFF alone delivers FileStep::Leave.
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_image_drop_with(vec![StagedEntry::Image(bad_tiff)], (5.0, 6.0), move |step| {
+        tx.send(step).ok();
+    }));
+    assert_eq!(rx.recv().unwrap(), FileStep::Leave);
+
+    // Corrupt TIFF beside a plain file still delivers the plain file.
+    let entries = vec![
+        StagedEntry::File(PathBuf::from("/tmp/keep.txt")),
+        StagedEntry::Image(StagedImage {
+            kind: "public.tiff",
+            ext: "png",
+            stem: "broken".into(),
+            bytes: b"not a tiff".to_vec(),
+        }),
+    ];
+    assert_eq!(materialize_entries(entries), vec![PathBuf::from("/tmp/keep.txt")]);
+}
+
+#[test]
+fn pending_drop_merges_leading_images_and_promises_in_either_completion_order() {
+    // Order 1: images finish first, then two promises.
+    let mut p = PendingDrop::new(3, Vec::new());
+    assert_eq!(p.finish_leading(vec!["file.txt".into(), "img.png".into()]), None);
+    assert_eq!(p.finish_promise(Some("p1.pdf".into())), None);
+    assert_eq!(
+        p.finish_promise(Some("p2.pdf".into())),
+        Some(vec!["file.txt".into(), "img.png".into(), "p1.pdf".into(), "p2.pdf".into()]),
+    );
+
+    // Order 2: promise finishes before images finish; item order stays leading-then-promised.
+    let mut p2 = PendingDrop::new(2, Vec::new());
+    assert_eq!(p2.finish_promise(Some("p1.pdf".into())), None);
+    assert_eq!(
+        p2.finish_leading(vec!["img.png".into()]),
+        Some(vec!["img.png".into(), "p1.pdf".into()]),
+    );
+
+    // Failed promise + empty leading yields empty Vec (turns into FileStep::Leave).
+    let mut p3 = PendingDrop::new(2, Vec::new());
+    assert_eq!(p3.finish_promise(None), None);
+    assert_eq!(p3.finish_leading(Vec::new()), Some(Vec::new()));
 }
 
 #[test]
@@ -174,16 +278,83 @@ fn the_operation_follows_the_source() {
 #[test]
 fn moves_coalesce_and_steps_track_the_drag() {
     let key = 0xd0d0;
+    let _guard = register(key);
     push(key, FileStep::Enter(vec!["a".into()], Some((1.0, 1.0))));
     push(key, FileStep::Move((2.0, 2.0)));
     push(key, FileStep::Move((3.0, 3.0)));
     assert!(over(key));
     push(key, FileStep::Drop(vec!["a".into()], Some((3.0, 3.0))));
     assert!(!over(key));
-    let steps = DESTS.with(|d| std::mem::take(&mut d.borrow_mut().get_mut(&key).unwrap().steps));
+    let steps = take_key(key);
     assert_eq!(steps, [
         FileStep::Enter(vec!["a".into()], Some((1.0, 1.0))),
         FileStep::Move((3.0, 3.0)),
         FileStep::Drop(vec!["a".into()], Some((3.0, 3.0))),
     ]);
+}
+
+#[test]
+fn dropping_guard_prunes_view_and_rejects_stale_promises_on_recycled_address() {
+    let key = 0xd0d1;
+    let first = register(key);
+    let stale_token = first.token;
+    push(key, FileStep::Enter(vec!["stale".into()], Some((1.0, 1.0))));
+    assert!(over(key));
+
+    drop(first);
+    assert!(DESTS.with(|d| !d.borrow().contains_key(&key)), "dropping the guard must prune DESTS");
+    assert!(!over(key));
+
+    // A late promise arriving after the window closed must not re-insert into DESTS.
+    push_for(key, stale_token, FileStep::Drop(vec!["late".into()], Some((2.0, 2.0))));
+    assert!(DESTS.with(|d| !d.borrow().contains_key(&key)));
+
+    // A new window allocated at the same content view address starts clean and ignores the
+    // closed window's late promise.
+    let second = register(key);
+    assert_ne!(second.token, stale_token);
+    assert!(!over(key));
+    assert!(take_key(key).is_empty());
+
+    push_for(key, stale_token, FileStep::Drop(vec!["late".into()], Some((2.0, 2.0))));
+    assert!(take_key(key).is_empty());
+
+    push_for(key, second.token, FileStep::Drop(vec!["fresh".into()], Some((4.0, 5.0))));
+    assert_eq!(take_key(key), [FileStep::Drop(vec!["fresh".into()], Some((4.0, 5.0)))]);
+
+    drop(second);
+    assert!(DESTS.with(|d| !d.borrow().contains_key(&key)));
+}
+
+#[test]
+fn kvo_observed_drop_subclass_in_both_orders() {
+    use objc2_foundation::NSObject;
+    let key = NSString::from_str("probe");
+    let observer = NSObject::new();
+
+    // Order 1: Rune subclasses first, then KVO observes and removes the observer.
+    let below = NSObject::new();
+    // SAFETY: `below` and `observer` are live `NSObject` instances; KVO selectors match Foundation.
+    unsafe {
+        assert!(subclass_view(&below));
+        assert!(has_subclass(&below, b"RuneDrops_"));
+        let _: () = msg_send![&*below, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
+        let kvo_class = below.class();
+        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
+        assert!(subclass_view(&below), "already-subclassed view stays valid beneath KVO");
+        assert!(std::ptr::eq(below.class(), kvo_class), "KVO's class must stay on top");
+        let _: () = msg_send![&*below, removeObserver: &*observer, forKeyPath: &*key];
+    }
+
+    // Order 2: KVO observes first, then Rune runs, then KVO removes the observer.
+    let above = NSObject::new();
+    // SAFETY: `above` and `observer` are live `NSObject` instances; KVO selectors match Foundation.
+    unsafe {
+        let _: () = msg_send![&*above, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
+        let kvo_class = above.class();
+        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
+        assert!(!subclass_view(&above), "skip already KVO-observed view");
+        assert!(std::ptr::eq(above.class(), kvo_class), "KVO's class must stay on top");
+        let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
+    }
 }

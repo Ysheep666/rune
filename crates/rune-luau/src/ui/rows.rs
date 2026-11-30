@@ -9,16 +9,21 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::os::raw::c_int;
 use std::rc::{Rc, Weak};
 
 use mlua::ffi;
 use rune::{El, GrowthSpec, col};
+use rustc_hash::FxHashMap;
 
 use super::props::{self, Atom, Props, Value};
-use super::view::{mix, version_hash};
+use super::view::{mix, mix_salt, version_hash};
 use super::{Callback, Event, guard, top};
 use crate::script::Inner;
+
+/// Cap on per-spec cached `rowKey` results so even a huge list stays bounded in memory.
+const KEY_CACHE_CAP: usize = 65_536;
 
 /// A list's rows, as layout asks for them.
 #[derive(Clone)]
@@ -42,6 +47,9 @@ pub(crate) struct Spec {
     /// The rows stack in the list's own element, inside a scrolling ancestor, rather than in a
     /// viewport of their own.
     pub(crate) inline: bool,
+    /// Appearance and motion mode active when this list was built, carried into lazy row builds.
+    pub(crate) dark: bool,
+    pub(crate) reduced_motion: bool,
 }
 
 pub(crate) unsafe extern "C-unwind" fn ui_virtual_list(state: *mut ffi::lua_State) -> c_int {
@@ -72,6 +80,9 @@ pub(crate) unsafe extern "C-unwind" fn ui_virtual_list(state: *mut ffi::lua_Stat
                         (Ok(Atom::RenderRow), Value::Func) => render = Some(frame.env.reference(state, -1)),
                         (Ok(Atom::RowKey), Value::Func) => row_key = Some(frame.env.reference(state, -1)),
                         (Ok(Atom::OnVisibleRows), Value::Func) => visible = Some(frame.env.reference(state, -1)),
+                        (Ok(Atom::OnScroll), Value::Func) => p.on_scroll = Some(frame.env.reference(state, -1)),
+                        (Ok(Atom::OnScroll), Value::Nil) => {}
+                        (Ok(Atom::OnScroll), other) => return Err(format!("onScroll must be a function, got {}", props::name(other))),
                         (Ok(Atom::Gap), Value::Num(n)) => gap = n as f32,
                         (Ok(Atom::ScrollY), Value::Bool(b)) => own = b,
                         (Ok(Atom::Key), Value::Str(s)) => key = Some(s.to_owned()),
@@ -79,20 +90,21 @@ pub(crate) unsafe extern "C-unwind" fn ui_virtual_list(state: *mut ffi::lua_Stat
                         (Ok(atom @ (Atom::Count | Atom::EstimatedRowHeight | Atom::RenderRow | Atom::RowKey | Atom::RowVersions | Atom::OnVisibleRows | Atom::Gap)), other) => {
                             return Err(format!("ui.virtualList {atom:?} can't be a {}", props::name(other)));
                         }
-                        (Ok(Atom::OnPress), _) => frame.env.warn_once("ui.virtualList takes no onPress".into()),
+                        (Ok(Atom::OnPress), _) => super::unknown_prop(&frame.env, Some("virtualList"), "onPress")?,
                         (Ok(atom), _) => p.decode_at(&mut list, state, atom, -1, &frame.env, false)?,
-                        (Err(name), _) => frame.env.warn_once(format!("unknown prop {name}")),
+                        (Err(name), _) => super::unknown_prop(&frame.env, Some("virtualList"), name)?,
                     }
                     ffi::lua_settop(state, -3);
                 }
                 let render = render.ok_or("ui.virtualList needs renderRow")?;
                 let key = key.unwrap_or_else(|| "list".to_owned());
                 let env = &frame.env;
-                let version = mix(version.unwrap_or(env.version), env.salt);
+                let env_salt = mix_salt(env.salt, env.dark, env.reduced_motion);
+                let version = mix(version.unwrap_or(env.version), env_salt);
                 let spec = Spec {
                     count,
                     estimate,
-                    keys_version: if row_key.is_none() { Some(env.salt) } else { Some(version) },
+                    keys_version: if row_key.is_none() { Some(env_salt) } else { Some(version) },
                     version,
                     row_versions: row_versions.map(|vs| vs.into_iter().map(|v| mix(v, version)).collect()),
                     render,
@@ -101,12 +113,14 @@ pub(crate) unsafe extern "C-unwind" fn ui_virtual_list(state: *mut ffi::lua_Stat
                     gap,
                     id: format!("{}{key}", env.prefix).into(),
                     inline: !own,
+                    dark: env.dark,
+                    reduced_motion: env.reduced_motion,
                 };
                 if own {
                     p.scroll = Some((false, true));
                 }
+                p.key = Some(key);
                 p.finish(&mut list, env, false, None, frame.attach);
-                list.set_key(key);
                 let el = (frame.attach.rows)(list, spec);
                 let handle = frame.put(el)?;
                 ffi::lua_pushlightuserdata(state, handle);
@@ -134,17 +148,41 @@ unsafe fn versions(state: *mut ffi::lua_State) -> Result<Vec<u64>, String> {
     }
 }
 
+/// Resolves row `i`'s key from the per-spec cache or computes it once via `compute`.
+/// Drops the cache borrow before entering the VM so a callback can never re-enter a live borrow.
+fn cached_row_key(cache: &RefCell<FxHashMap<usize, Rc<str>>>, i: usize, compute: impl FnOnce() -> Option<String>) -> String {
+    if let Some(cached) = cache.borrow().get(&i) {
+        return cached.to_string();
+    }
+    match compute() {
+        Some(key) => {
+            let mut map = cache.borrow_mut();
+            if map.len() < KEY_CACHE_CAP {
+                map.insert(i, Rc::from(key.as_str()));
+            }
+            key
+        }
+        None => i.to_string(),
+    }
+}
+
 /// Makes `list` (the node its props built) a virtual list: the rows' stack inside it as its
 /// viewport, or itself when the list is inline.
 pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
     let keys = spec.clone();
     let rows = spec.clone();
+    let key_cache: Rc<RefCell<FxHashMap<usize, Rc<str>>>> = Rc::default();
+    let keys_cache = key_cache.clone();
+    let rows_cache = key_cache;
     let (stack, viewport) = if spec.inline { (list, None) } else { (col().key("rows").w_full(), Some(list)) };
     let mut stack = stack.gap(spec.gap).growth(GrowthSpec::default()).virtual_rows(
         spec.count,
         spec.estimate,
         move |s: &S, i| match &keys.key {
-            Some(cb) => upgrade(&cb.script).and_then(|script| script.around_read(s, || script.row_key(cb, i))).unwrap_or_else(|| i.to_string()).into(),
+            Some(cb) => cached_row_key(&keys_cache, i, || {
+                upgrade(&cb.script).and_then(|script| script.around_read(s, || script.row_key(cb, i)))
+            })
+            .into(),
             None => i.to_string().into(),
         },
         move |s: &S, i| {
@@ -152,7 +190,7 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
             script
                 .around_read(s, || {
                     let key = match &rows.key {
-                        Some(cb) => script.row_key(cb, i),
+                        Some(cb) => cached_row_key(&rows_cache, i, || Some(script.row_key(cb, i))),
                         None => i.to_string(),
                     };
                     // Rune keys the row by `key` whatever its memo id; keying the root by that id
@@ -170,7 +208,7 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
     if let Some(cb) = spec.visible {
         stack = stack.on_visible_rows(move |s: &mut S, range| {
             let Some(script) = cb.script.upgrade() else { return false };
-            let event = Event { kind: "visible-rows", key: None, mods: None, rows: Some((range.start + 1, range.end)), entered: None, fields: Rc::new([]) };
+            let event = Event { kind: "visible-rows", key: None, mods: None, rows: Some((range.start + 1, range.end)), entered: None, scroll: None, fields: Rc::new([]) };
             script.around_write(s, None, |tx| script.handle(&cb, event, tx));
             true
         });
@@ -184,3 +222,7 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
 fn upgrade(script: &Weak<Inner>) -> Option<Rc<Inner>> {
     script.upgrade()
 }
+
+#[cfg(test)]
+#[path = "rows_tests.rs"]
+mod tests;
