@@ -448,9 +448,9 @@ impl<'a> TextFlow<'a> {
         }
     }
 
-    /// Where an empty paragraph's caret or newline box, `size` px wide, starts: after its left
-    /// indent when reading left to right, or inside its right padding from the wrap width when
-    /// reading right to left.
+    /// Where an empty paragraph's newline box, `size` px wide, starts, and the right edge of an
+    /// empty line's caret: after its left indent when reading left to right, or inside its right
+    /// padding from the wrap width when reading right to left.
     pub(crate) fn blank_start(self, p: &Piece<'_>, size: f32) -> f32 {
         let indent = if p.index == 0 {
             match self {
@@ -467,15 +467,29 @@ impl<'a> TextFlow<'a> {
     }
 
     /// The caret's box at content byte `at`, on `side` of it, `size` px wide.
+    ///
+    /// Reading left to right, a caret at the start of a line stands in the line's leading space
+    /// with its right edge on the first cluster's position, the way a native text view draws the
+    /// caret at its text container's origin while the glyphs begin after the container's inset:
+    /// the caret marks the position, it does not cover the character at it. Elsewhere, and at the
+    /// right edge of a right-to-left line, it sits on the boundary it marks.
     pub fn caret(self, at: usize, side: parley::layout::Affinity, size: f32) -> parley::BoundingBox {
         let p = self.piece_at(at);
         if p.is_blank() {
-            // An empty line's caret stands at its start: the right edge of a right-to-left one.
-            let x = self.blank_start(&p, size) as f64;
+            // An empty line's caret stands at its start: the right edge of a right-to-left one,
+            // the leading space before a left-to-right one.
+            let x = match p.flow {
+                Flow::Rtl => self.blank_start(&p, size),
+                Flow::Ltr => self.blank_start(&p, size) - size,
+            } as f64;
             return parley::BoundingBox::new(x, p.y as f64, x + size as f64, (p.y + p.height) as f64);
         }
         let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), side);
         let mut bb = cursor_geometry(&c, p.layout, size);
+        if p.flow == Flow::Ltr && cursor::at_line_start(&c, p.layout) {
+            bb.x0 -= size as f64;
+            bb.x1 -= size as f64;
+        }
         bb.y0 += p.y as f64;
         bb.y1 += p.y as f64;
         bb

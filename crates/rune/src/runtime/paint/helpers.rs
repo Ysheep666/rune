@@ -261,17 +261,27 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
     // The text scales with its box, so the caret does too.
     let mut x = text_x(spec, x0, x1, text_width(layout.full_width() * scale), layout.flow());
     let y = text_y(spec, y0, y1, text_height(spec, layout, s) * scale);
+    let rounded = (scale - 1.0).abs() <= 1e-5;
+    let caret_w = if rounded { (1.5 * s).round().max(1.0) } else { (1.5 * s * scale).max(1.0) };
+    // A caret in a line's leading space starts left of the text: up to its own width outside the
+    // node's box, since a field's padding usually sits on a shell around it. A field scrolled
+    // inside its box has no leading space to stand in.
+    let mut left = r[0] - caret_w;
     if input.single_line && let Some(l) = laid.single() {
-        x -= single_line_scroll(scrolls, &n.path, input, &spec.content, l, s, (x1 - x0) / scale.max(1e-4)) * scale;
+        let scroll = single_line_scroll(scrolls, &n.path, input, &spec.content, l, s, (x1 - x0) / scale.max(1e-4)) * scale;
+        x -= scroll;
+        if scroll > 0.0 {
+            left = x0;
+        }
     }
     let bb = layout.caret(caret_index(e, &spec.content), e.affinity, 1.5 * s);
-    let (cx, cy) = (x + bb.x0 as f32 * scale, y + bb.y0 as f32 * scale);
+    let (cx, cy) = ((x + bb.x0 as f32 * scale).max(left), y + bb.y0 as f32 * scale);
     let h = (if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s }) * scale;
-    let (caret_x, caret_w) = if (scale - 1.0).abs() <= 1e-5 {
+    let caret_x = if rounded {
         let gx = if gliding { pixel_snap::text_glide(r[0]) } else { 0.0 };
-        ((cx - gx).round() + gx, (1.5 * s).round().max(1.0))
+        (cx - gx).round() + gx
     } else {
-        (cx, (1.5 * s * scale).max(1.0))
+        cx
     };
     // The candidate window opens under the clause being converted, its left edge at the
     // clause's start, as it does in a native field; else at the caret.

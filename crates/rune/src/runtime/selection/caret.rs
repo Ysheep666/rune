@@ -271,7 +271,10 @@ impl RuntimeCore {
             let s = self.env.scale;
             let bb = laid.view().caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, 1.5 * s);
             let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-            return Some([x + bb.x0 as f32 / s, y + bb.y0 as f32 / s, 1.5, h]);
+            // A caret in a line's leading space starts left of the text: up to its own width
+            // outside the node's box, since a field's padding usually sits on a shell around it.
+            let left = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport)[0] - 1.5;
+            return Some([(x + bb.x0 as f32 / s).max(left), y + bb.y0 as f32 / s, 1.5, h]);
         }
         let (fi, byte, affinity) = self.caret_browse_focus_in(nodes)?;
         if fi != i { return None; }

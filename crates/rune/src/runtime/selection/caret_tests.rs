@@ -52,8 +52,10 @@ fn assert_caret_aligned(rt: &Runtime<Vec<TextEdit>>, key: &str, step: &str) {
     let field = els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{step}: {key} not mounted"));
     assert!(field.focused, "{step}: {key} should be focused");
     let caret = field.caret.unwrap_or_else(|| panic!("{step}: {key} missing ElementInfo::caret"));
+    // A caret at a line's start stands in the leading space, up to its own width left of the
+    // field's box.
     assert!(
-        caret[0] >= field.rect[0] - 1.0
+        caret[0] >= field.rect[0] - caret[2] - 0.5
             && caret[0] + caret[2] <= field.rect[0] + field.rect[2] + 2.0
             && caret[1] >= field.rect[1] - 1.0
             && caret[1] + caret[3] <= field.rect[1] + field.rect[3] + 1.0,
@@ -64,9 +66,11 @@ fn assert_caret_aligned(rt: &Runtime<Vec<TextEdit>>, key: &str, step: &str) {
         caret[1] >= viewport[1] - 1.0 && caret[1] + caret[3] <= viewport[1] + viewport[3] + 1.0,
         "{step}: caret {caret:?} outside viewport {viewport:?}"
     );
+    // The candidate window opens at the insertion point: the caret's right edge when it stands
+    // in a leading space, the caret itself elsewhere.
     let ime = rt.ime_area.unwrap_or_else(|| panic!("{step}: missing ime_area"));
     assert!(
-        (ime[0] - caret[0]).abs() <= 1.0 && (ime[1] - caret[1]).abs() <= 1.0,
+        ime[0] >= caret[0] - 1.0 && ime[0] <= caret[0] + caret[2] + 1.0 && (ime[1] - caret[1]).abs() <= 1.0,
         "{step}: ime_area {ime:?} disagrees with caret {caret:?}"
     );
 }

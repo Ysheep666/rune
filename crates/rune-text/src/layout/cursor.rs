@@ -178,6 +178,18 @@ pub(crate) fn line_block_bounds(
     Some((m.block_min_coord, m.block_max_coord))
 }
 
+/// Whether `cursor` stands at the start of the line it resolves to: the position just before that
+/// line's first cluster, where a caret has the line's leading space to its left rather than a
+/// cluster's ink. A position that ends one line and starts the next resolves by affinity, so a
+/// downstream caret at a soft wrap counts as that line's start and an upstream one does not.
+pub(crate) fn at_line_start(cursor: &parley::editing::Cursor, layout: &Layout<Ink>) -> bool {
+    let at = cursor.index();
+    match line_for_cursor(layout, at, cursor.affinity()) {
+        Some((_, line)) => at == line.text_range().start,
+        None => false,
+    }
+}
+
 /// Caret rectangle in layout device px, resolving the line by byte range and affinity and placing
 /// bidi boundaries at their primary (enclosing-direction) visual edge. Also adds
 /// `line.metrics().inline_min_coord` for indented blocks and moves carets outside pill chips.

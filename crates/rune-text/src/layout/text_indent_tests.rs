@@ -286,9 +286,10 @@ Second paragraph stays unindented.";
     assert!((pl2.paragraphs[0].layout.get(0).unwrap().metrics().offset - (-32.0)).abs() < 0.5);
     assert_eq!(pl2.paragraphs[1].layout.get(0).unwrap().metrics().offset, 0.0);
 
-    // Blank first paragraph still places byte-0 caret at the indented start.
+    // Blank first paragraph: its byte-0 caret ends at the indented start, in the leading space.
     let blank_first = ts.layout_text(&spec("
 Second line", 20.0, TextDir::Fixed(Flow::Ltr), false, true), true, 1.0, Some(160.0), Alignment::Start, None);
     let caret = blank_first.view().caret(0, Affinity::Downstream, 1.5);
-    assert!((caret.x0 as f32 - 20.0).abs() < 0.5, "blank first paragraph caret={:?}", caret);
+    assert!((caret.x1 as f32 - 20.0).abs() < 0.5, "blank first paragraph caret={:?}", caret);
+    assert!((caret.x0 as f32 - 18.5).abs() < 0.5, "blank first paragraph caret={:?}", caret);
 }

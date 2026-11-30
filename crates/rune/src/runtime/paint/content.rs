@@ -1045,6 +1045,9 @@ impl RuntimeCore {
             };
             if let Some(cc) = caret_color {
                 for c in caret.into_iter().chain(extra_carets) {
+                    // A caret in a line's leading space starts left of the text's box: a node whose
+                    // text is clipped to its box keeps it inside rather than clipping it away.
+                    let c = [c[0].max(clip[0]), c[1], c[2], c[3]];
                     if c[2] > 0.0 && c[3] > 0.0
                         && c[0] + c[2] > clip[0] && c[0] < clip[2]
                         && c[1] + c[3] > clip[1] && c[1] < clip[3]

@@ -48,12 +48,9 @@ x", &blocks, style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignm
         let filled_x = filled.view().caret(4, Affinity::Downstream, caret_w).x0 as f32;
         let indent = (blk.indent_pt(style.size) * scale).round();
         assert_eq!(empty_x, filled_x, "LTR {blk:?}: empty caret x should match filled start");
-        assert_eq!(empty_x, indent, "LTR {blk:?}: empty caret x should equal block indent");
-        if blk == Block::Paragraph {
-            assert_eq!(empty_x, 0.0);
-        } else {
-            assert!(empty_x > 0.0);
-        }
+        // A left-to-right caret at a line's start stands in the leading space, its right edge on
+        // the first cluster, so it never covers the character it marks.
+        assert_eq!(empty_x + caret_w, indent, "LTR {blk:?}: the caret ends where the line's text begins");
 
         // RTL: right-edge caret respects code block right padding.
         let rtl_empty = ts.layout_text(&input("א
@@ -70,8 +67,8 @@ x", &blocks, style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignm
 ", &[Block::Paragraph, Block::Numbered(0)], style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignment::Start, None);
     let to_para = ts.layout_text(&input("one
 ", &[Block::Numbered(0), Block::Paragraph], style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignment::Start, None);
-    assert_eq!(to_list.view().caret(4, Affinity::Downstream, caret_w).x0 as f32, (Block::Numbered(0).indent_pt(style.size) * scale).round());
-    assert_eq!(to_para.view().caret(4, Affinity::Downstream, caret_w).x0 as f32, 0.0);
+    assert_eq!(to_list.view().caret(4, Affinity::Downstream, caret_w).x0 as f32, (Block::Numbered(0).indent_pt(style.size) * scale).round() - caret_w);
+    assert_eq!(to_para.view().caret(4, Affinity::Downstream, caret_w).x0 as f32, -caret_w);
 }
 
 #[test]
