@@ -578,3 +578,31 @@ fn per_corner_continuous_card_clips_image_child_and_nested_layers() {
     }
     assert_eq!(out[(48 * 128 + 64) * 4 + 3], 255, "interior remains opaque");
 }
+
+#[test]
+fn clip_inset_spares_the_elements_own_edge_and_cuts_descendants() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().child(
+            el().size(64.0, 40.0).absolute(8.0, 8.0).corners([16.0; 4]).clip_inset(4.0)
+                .fill(Color::BLACK)
+                .child(el().size(64.0, 40.0).fill(Color::WHITE)),
+        )
+    }
+    let mut rt = Runtime::new((), view, (80.0, 56.0), Env { scale: 1.0, system_dark: true });
+    rt.frame(0.0);
+    let layer = rt.instances.iter().find(|i| i.params[1] == KIND_LAYER).expect("inset clip opens a layer after the element's own paint");
+    assert_eq!(layer.clip, [12.0, 12.0, 68.0, 44.0], "inset rect sits 4 points inside the box");
+    assert_eq!(unpack_clip_radii(layer.fade[3]), [12.0; 4], "each radius loses the inset, keeping the arcs concentric");
+    assert!(!rt.instances.iter().any(|i| i.params[1] != KIND_LAYER && i.fade[3] != 0), "the element's own fill is never masked");
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 80, 56);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (80, 56));
+    let out = pixels(&gpu, &renderer, &target);
+    let at = |x: usize, y: usize| { let i = (y * 80 + x) * 4; [out[i], out[i + 1], out[i + 2]] };
+    assert_eq!(at(9, 28), [0, 0, 0], "the band the inset spares keeps the element's own fill");
+    assert_eq!(at(13, 28), [255, 255, 255], "descendants start at the inset rect");
+    assert_eq!(at(13, 13), [0, 0, 0], "a descendant's square corner is cut by the shrunk arc");
+    assert_eq!(at(18, 18), [255, 255, 255], "the shrunk arc keeps the inside of the corner");
+}

@@ -730,6 +730,37 @@ impl RuntimeCore {
                 if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) { clip[1] = clip[1].max(r[1]); }
                 inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
             }
+            // `El::clip_inset`: descendants draw inside the box shrunk by the inset, every corner
+            // radius cut by the same amount, so the shrunk arcs stay concentric with this
+            // element's own and no descendant corner can poke through the rounding. Its own fill,
+            // border and shadows keep the full edge — the layer opens after they are painted.
+            if let Some(inset) = n.vis.clip_inset {
+                let shrink = inset * sc * s;
+                let edges = [r[0] + shrink, r[1] + shrink, (r[2] - shrink).max(r[0] + shrink), (r[3] - shrink).max(r[1] + shrink)];
+                let half = (edges[2] - edges[0]).min(edges[3] - edges[1]) * 0.5;
+                let base = n.vis.clip_corners.unwrap_or_else(|| {
+                    if n.vis.radii() != [0.0; 4] {
+                        p.radius.0
+                    } else {
+                        [n.vis.clip_radius.unwrap_or(0.0); 4]
+                    }
+                });
+                let radii = base.map(|radius| {
+                    let radius = (radius.max(0.0) * sc * s - shrink).max(0.0).min(half);
+                    if n.vis_flags.continuous_corners() && radius > 0.0 { -radius } else { radius }
+                });
+                clip = intersect(clip, edges);
+                let mut marker = Instance::begin_layer(
+                    [edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]],
+                    edges,
+                    Default::default(),
+                );
+                marker.fade = crate::render::pack_fade(fade, fade_origin, edges);
+                marker.round_clip_corners(radii);
+                layers.push((i, self.instances.len(), self.surfaces.len()));
+                self.instances.push(marker);
+                if self.track_marks { self.marks.resize(self.instances.len(), mark); }
+            }
             let mut dy = pinh.dy;
             let snap_off = pinh.snap_off() || n.vis_flags.no_pixel_snap() || turn_index != 0;
             let mut next_rigid = pinh.rigid;

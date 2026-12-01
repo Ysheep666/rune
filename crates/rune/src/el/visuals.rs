@@ -657,6 +657,17 @@ impl El {
         cold.clip_radius = Some(clamped.into_iter().fold(0.0, f32::max));
         self
     }
+    /// Clip this element's **descendants** to its own rounded rectangle shrunk by `inset` points on
+    /// every side. Each corner radius loses the same `inset` (never below zero), so the clipped
+    /// arcs stay concentric with the element's own and a corner cannot poke out of the rounding.
+    /// The element's own fill, border and shadows still reach its edge — the CSS reading of
+    /// `overflow: hidden` on a box whose content starts `inset` points in. Radii come from
+    /// [`El::corners`] (or the presented [`El::radius`]); [`El::clip_corners`] overrides them.
+    /// Hit testing uses the rectangular bounds of the shrunk rect.
+    pub fn clip_inset(mut self, inset: f32) -> Self {
+        self.vis.cold_mut().clip_inset = Some(inset.max(0.0));
+        self
+    }
     /// Punch a round hole through this element and everything it and its descendants draw: clear
     /// within `inner` points of `center` (points from the element's top-left, which may lie
     /// outside it), whole from `outer` points, and ramping linearly between, as CSS

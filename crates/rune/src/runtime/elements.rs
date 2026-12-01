@@ -467,7 +467,7 @@ impl RuntimeCore {
                     wrap: n.text.as_ref().is_some_and(|t| t.wrap),
                     truncate: n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
                     text_cut: !secure && n.text_cut(s),
-                    clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
+                    clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || n.vis.clip_inset.is_some() || !p.mask.is_none(),
                     scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
                     raised: n.vis_flags.raise(),
                     hover: if (n.focus.highlight.is_some() && self.highlight_visible(i)) || (n.focus.fill.is_some() && self.focus_ring_visible(i)) { 1.0 }

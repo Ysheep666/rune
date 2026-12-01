@@ -78,7 +78,7 @@ impl paint_state::PaintState {
         // Matched flights paint last (see `update_layer_paint_order`).
         ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
             let n = &tree.nodes[pair[0]];
-            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.group_fade || n.collapsing
+            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.clip_inset.is_some() || n.vis.group_opacity.is_some() || n.group_fade || n.collapsing
                 || n.vis.layer_opacity < 1.0 || fades(n.looping.as_deref().copied())
                 || scene.presented(n.id).is_some_and(|p| (p.opacity > 0.0 && p.opacity < 1.0) || p.blur > 0.0 || p.transform.rotate.abs() > 1e-6))
         })
@@ -179,19 +179,23 @@ impl paint_state::PaintState {
                 instances.push(marker);
                 layers.push((p, start, surfaces_len));
             }
-            if let Some(radius) = ancestor.vis.clip_radius {
+            if ancestor.vis.clip_radius.is_some() || ancestor.vis.clip_inset.is_some() {
                 let [x, y, w, h] = self.unturned_drawn.get(p).filter(|_| k != 0)
                     .map_or_else(|| self.drawn[p].map(|v| v * s), |&(b, _)| [b[0] * s, b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s]);
+                let shrink = ancestor.vis.clip_inset.unwrap_or(0.0) * self.inh_scratch[p].scale * s;
                 let radii = ancestor.vis.clip_corners.unwrap_or_else(|| {
-                    if ancestor.vis.radii() != [0.0; 4] {
+                    if ancestor.vis.radii() != [0.0; 4] || ancestor.vis.clip_radius.is_none() {
                         scene.presented(ancestor.id).map_or(ancestor.vis.radii(), |p| p.radius.0)
-                    } else { [radius; 4] }
+                    } else { [ancestor.vis.clip_radius.unwrap_or(0.0); 4] }
                 }).map(|radius| {
-                    let radius = (radius.max(0.0) * self.inh_scratch[p].scale * s).min(w.min(h) * 0.5);
+                    let radius = (radius.max(0.0) * self.inh_scratch[p].scale * s - shrink)
+                        .max(0.0)
+                        .min((w - 2.0 * shrink).min(h - 2.0 * shrink).max(0.0) * 0.5);
                     if ancestor.vis_flags.continuous_corners() { -radius } else { radius }
                 });
                 let start = instances.len();
-                let mut marker = Instance::begin_layer([x, y, w, h], [x, y, x + w, y + h], Default::default());
+                let (ix, iy, iw, ih) = (x + shrink, y + shrink, (w - 2.0 * shrink).max(0.0), (h - 2.0 * shrink).max(0.0));
+                let mut marker = Instance::begin_layer([ix, iy, iw, ih], [ix, iy, ix + iw, iy + ih], Default::default());
                 marker.round_clip_corners(radii);
                 instances.push(marker);
                 layers.push((p, start, surfaces_len));

@@ -123,6 +123,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && n.vis.cutouts.is_empty()
         && n.vis.clip_radius.is_none()
         && n.vis.clip_corners.is_none()
+        && n.vis.clip_inset.is_none()
         && info.unmasked
         && !n.collapsing
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
