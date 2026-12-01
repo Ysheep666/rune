@@ -154,6 +154,37 @@ impl El {
         self
     }
 
+    /// [`El::on_hover`] with a [`Tx`], for a handler that asks to hear the hover again while the
+    /// pointer rests ([`Tx::hover_repeat_after`]).
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use rune::{El, Tx, el};
+    /// # let _: El = el().on_hover_tx(|s: &mut usize, tx: &mut Tx| {
+    /// if tx.hover_repeat() {
+    ///     *s += 1;
+    /// }
+    /// tx.hover_repeat_after(Duration::from_millis(if tx.hover_repeat() { 50 } else { 150 }));
+    /// });
+    /// ```
+    #[track_caller]
+    pub fn on_hover_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.handlers.on_hover = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+        #[cfg(debug_assertions)]
+        { self.handlers.sites.hover = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    /// [`El::on_hover_tx`] for a component that doesn't read the app's state (a scroll bar's
+    /// overflow arrow), so it works in any app.
+    #[track_caller]
+    pub fn on_hover_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
+        self.handlers.on_hover = Some(Rc::new(move |_, tx| f(tx)));
+        #[cfg(debug_assertions)]
+        { self.handlers.sites.hover = Some(std::panic::Location::caller()); }
+        self
+    }
+
     /// Called with `true` when the pointer enters this element's visible rect and `false` when
     /// it leaves, descendants included (moving onto a child button is not a leave). It is not a
     /// hit target, so it never takes presses or hover from its children. A held press keeps the

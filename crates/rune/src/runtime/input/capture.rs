@@ -363,7 +363,9 @@ pub(in crate::runtime) struct PointerState {
     /// The presses counted into `Drag::clicks`.
     press_clicks: crate::runtime::press_run::PressRun,
     /// The held press's drag repeat (`Tx::drag_repeat_after`).
-    pub(super) press_repeat: crate::runtime::press_repeat::PressRepeat,
+    pub(super) press_repeat: crate::runtime::press_repeat::Repeat,
+    /// The hovered element's hover repeat (`Tx::hover_repeat_after`).
+    pub(super) hover_repeat: crate::runtime::press_repeat::Repeat,
     drag_data: f32,
     /// The middle button's autoscroll (`runtime/input/autoscroll.rs`).
     pub(super) autoscroll: crate::runtime::autoscroll::Autoscroll,
@@ -402,6 +404,7 @@ impl PointerState {
             tint: Default::default(),
             press_clicks: Default::default(),
             press_repeat: Default::default(),
+            hover_repeat: Default::default(),
             drag_data: 0.0,
             autoscroll: Default::default(),
             touch: Default::default(),

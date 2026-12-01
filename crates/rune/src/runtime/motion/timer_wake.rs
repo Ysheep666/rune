@@ -522,7 +522,7 @@ impl RuntimeCore {
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
         else if self.commit.is_settling() || self.host.window_frame.is_some() { Some("a settle or window frame") }
-        else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
+        else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.hover_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }
         else if !self.surfaces.is_empty() { Some("a native surface") }

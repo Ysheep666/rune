@@ -159,6 +159,8 @@ impl RuntimeCore {
         // What's hovered stays; one that left the tree or turned inert lets go now.
         if held { hovered = self.pointer.hovered.as_deref().and_then(|p| self.hover_live(p)); }
         if hovered.map(|i| self.tree.nodes[i].path.as_str()) == self.pointer.hovered.as_deref() { return; }
+        // A hover repeat belongs to the element the pointer rested on; another one is not it.
+        self.pointer.end_hover_repeat();
         self.pointer.hovered = hovered.map(|i| self.tree.nodes[i].path.clone());
         if let Some(path) = &self.pointer.hovered { self.frame.queue.push(Action::Hover(path.clone())); }
         // A row never takes focus from a text field (a search field above its results).

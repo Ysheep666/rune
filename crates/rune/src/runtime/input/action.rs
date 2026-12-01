@@ -14,6 +14,9 @@ pub(in crate::runtime) enum Action {
     /// `El::pointer_lock`: coalesced relative mouse delta `[dx, dy]` in points.
     PointerLockMotion(String, [f32; 2]),
     Hover(String),
+    /// A hover repeat (`Tx::hover_repeat_after`): the element the pointer rests on hears
+    /// `on_hover` again, with `Tx::hover_repeat` true.
+    HoverRepeat(String),
     HoverChange(String, bool),
     /// `El::on_selection_change`.
     SelectionChange(String, crate::SelectionChange),
@@ -185,7 +188,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Layout(..) => "on_layout_tx",
         Action::PointerMove(..) => "on_pointer_move_local",
         Action::PointerLockMotion(..) => "pointer_lock",
-        Action::Hover(_) => "on_hover",
+        Action::Hover(_) | Action::HoverRepeat(_) => "on_hover",
         Action::HoverChange(..) => "on_hover_change",
         Action::SelectionChange(..) => "on_selection_change",
         Action::Press(..) => "on_press",
@@ -217,7 +220,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
 #[cfg(debug_assertions)]
 pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
     match action {
-        Action::PointerMove(path, _) | Action::PointerLockMotion(path, _) | Action::DrawnLayout(path, ..) | Action::Layout(path, _) | Action::Hover(path) | Action::HoverChange(path, _) | Action::SelectionChange(path, _) | Action::Press(path, ..) | Action::DoublePress(path, ..) | Action::MiddlePress(path, ..) | Action::AnyPress(path, ..)
+        Action::PointerMove(path, _) | Action::PointerLockMotion(path, _) | Action::DrawnLayout(path, ..) | Action::Layout(path, _) | Action::Hover(path) | Action::HoverRepeat(path) | Action::HoverChange(path, _) | Action::SelectionChange(path, _) | Action::Press(path, ..) | Action::DoublePress(path, ..) | Action::MiddlePress(path, ..) | Action::AnyPress(path, ..)
         | Action::Link(path, ..) | Action::LinkSecondary(path, ..) | Action::LinkHover(path, ..) | Action::SecondaryPress(path, _) | Action::Drag(path, ..) | Action::DragRepeat(path, ..) | Action::DragStart(path)
         | Action::DragEnd(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) => Some(path),
         Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
@@ -323,7 +326,7 @@ impl RuntimeCore {
     fn handler_location(&self, action: &Action) -> Option<&'static std::panic::Location<'static>> {
         let sites = |path: &str| self.node(path).map(|n| n.handlers.sites);
         match action {
-            Action::Hover(p) => sites(p)?.hover,
+            Action::Hover(p) | Action::HoverRepeat(p) => sites(p)?.hover,
             Action::HoverChange(p, _) => sites(p)?.hover_change,
             Action::PointerMove(p, _) => sites(p)?.pointer_move,
             Action::PointerLockMotion(p, _) => sites(p)?.pointer_lock,
@@ -348,6 +351,7 @@ impl RuntimeCore {
         #[cfg(not(debug_assertions))]
         let live_label = live_only_handler(&action);
         let repeat = matches!(action, Action::DragRepeat(..));
+        let hover_repeat = matches!(action, Action::HoverRepeat(..));
         let ran = match action {
             Action::WindowFocus(focused) => {
                 if !focused { self.kbd.clear_held(); }
@@ -428,9 +432,13 @@ impl RuntimeCore {
                 f(app.states(), on, &mut one);
                 true
             }
-            Action::Hover(path) => {
+            Action::Hover(path) | Action::HoverRepeat(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover.clone()) else { return false };
+                one.hover_repeat = hover_repeat;
                 f(app.states(), &mut one);
+                if let Some(after) = one.hover_repeat_after.take() {
+                    self.arm_hover_repeat(&path, after);
+                }
                 true
             }
             Action::HoverChange(path, inside) => {

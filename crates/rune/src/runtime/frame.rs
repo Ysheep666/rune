@@ -317,6 +317,7 @@ impl RuntimeCore {
         self.frame.idle_frame_begins(self.animating, polled || due > 0 || due_touch, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
+        self.fire_hover_repeat();
         self.fire_press_repeat();
         self.fire_edge_scroll();
         self.fire_autoscroll();

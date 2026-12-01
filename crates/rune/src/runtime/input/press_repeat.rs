@@ -1,41 +1,43 @@
-//! A held press whose drag handler asked to hear it again ([`Tx::drag_repeat_after`]): a frame
-//! at or after the delay sends the handler the pointer as a `Phase::Move` its `Tx` marks
-//! as the repeat.
+//! A repeat a component asks for with a delay, while the element it asked from stays where that
+//! kind of repeat belongs: a held press's drag (`Tx::drag_repeat_after`, as AppKit repeats a held
+//! scroll bar track or stepper) or the hovered element's `on_hover` (`Tx::hover_repeat_after`, as
+//! AppKit scrolls a menu's overflow arrows while the pointer rests on one). A frame at or after
+//! the delay sends the handler once more, marked as the repeat on its `Tx`.
 use crate::machine::{Attempt, Effects, Seq};
 
 use super::*;
 
-/// The held press's repeat: armed for an element at a clock time, as one attempt, so a wake an
-/// earlier arm asked for changes nothing.
+/// One repeat: armed for an element at a clock time, as one attempt, so a wake an earlier arm
+/// asked for changes nothing.
 #[derive(Debug, Default)]
-pub(in crate::runtime) struct PressRepeat {
+pub(in crate::runtime) struct Repeat {
     seq: Seq,
-    state: Repeat,
+    state: State,
 }
 
 /// Where the repeat stands.
 #[derive(Clone, Debug, Default, PartialEq)]
-enum Repeat {
+enum State {
     /// No repeat waits.
     #[default]
     Idle,
-    /// `path`'s drag hears the pointer again at `due` (clock seconds), as attempt `attempt`.
+    /// `path` hears again at `due` (clock seconds), as attempt `attempt`.
     Armed { attempt: Attempt, path: String, due: f64 },
 }
 
-impl Repeat {
+impl State {
     fn attempt(&self) -> Option<Attempt> {
         match self {
-            Repeat::Armed { attempt, .. } => Some(*attempt),
-            Repeat::Idle => None,
+            State::Armed { attempt, .. } => Some(*attempt),
+            State::Idle => None,
         }
     }
 }
 
 enum Event<'a> {
-    /// `path`'s drag handler asked for a repeat due at this clock time.
+    /// `path`'s handler asked for a repeat due at this clock time.
     Arm { path: &'a str, due: f64 },
-    /// The release or a cancel ends the repeat.
+    /// The press's release or cancel, or a hover that moved on, ends the repeat.
     End,
     /// A frame at `now`, carrying the `attempt` its wake was asked for: the repeat fires only
     /// if that is still the armed one.
@@ -44,27 +46,27 @@ enum Event<'a> {
 
 #[derive(Debug, PartialEq)]
 enum Effect {
-    /// `path`'s drag hears the pointer again.
+    /// `path`'s handler hears again.
     Fire(String),
     /// Wake at this clock time, when the repeat is due.
     WakeAt(f64),
 }
 
-fn step(seq: &mut Seq, state: &mut Repeat, event: Event) -> Effects<Effect> {
+fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Effect> {
     match event {
         Event::Arm { path, due } => {
             let attempt = seq.next();
-            *state = Repeat::Armed { attempt, path: path.to_owned(), due };
+            *state = State::Armed { attempt, path: path.to_owned(), due };
             Effects::one(Effect::WakeAt(due))
         }
         Event::End => {
-            *state = Repeat::Idle;
+            *state = State::Idle;
             Effects::none()
         }
         Event::Due { attempt, now } => match state {
-            Repeat::Armed { attempt: armed, path, due } if *armed == attempt && *due <= now + 1e-6 => {
+            State::Armed { attempt: armed, path, due } if *armed == attempt && *due <= now + 1e-6 => {
                 let path = std::mem::take(path);
-                *state = Repeat::Idle;
+                *state = State::Idle;
                 Effects::one(Effect::Fire(path))
             }
             _ => Effects::none(),
@@ -72,24 +74,44 @@ fn step(seq: &mut Seq, state: &mut Repeat, event: Event) -> Effects<Effect> {
     }
 }
 
-impl PressRepeat {
-    fn step(&mut self, event: Event) -> Effects<Effect> {
-        step(&mut self.seq, &mut self.state, event)
+impl Repeat {
+    /// Arms a repeat for `path` due at `due`; returns the wake time to schedule.
+    fn arm(&mut self, path: &str, due: f64) -> f64 {
+        let mut wake = due;
+        for effect in step(&mut self.seq, &mut self.state, Event::Arm { path, due }) {
+            if let Effect::WakeAt(at) = effect {
+                wake = at;
+            }
+        }
+        wake
     }
 
-    /// The attempt a frame's wake for the repeat would carry, while one is armed.
-    fn attempt(&self) -> Option<Attempt> { self.state.attempt() }
+    /// Ends any armed repeat.
+    fn end(&mut self) {
+        let _ = step(&mut self.seq, &mut self.state, Event::End);
+    }
 
     /// A repeat waits past `now`.
     fn waiting(&self, now: f64) -> bool {
-        matches!(self.state, Repeat::Armed { due, .. } if now + 1e-6 < due)
+        matches!(self.state, State::Armed { due, .. } if now + 1e-6 < due)
     }
 
-    /// Follows a held press whose path shifted across a sibling change.
+    /// Follows an element whose path shifted across a sibling change.
     pub(super) fn rebind(&mut self, old: &str, new: &str) {
-        if let Repeat::Armed { path, .. } = &mut self.state && path == old {
+        if let State::Armed { path, .. } = &mut self.state && path == old {
             *path = new.to_owned();
         }
+    }
+
+    /// Consumes and returns the path of any repeat due by `now`.
+    fn take_due(&mut self, now: f64) -> Option<String> {
+        let attempt = self.state.attempt()?;
+        step(&mut self.seq, &mut self.state, Event::Due { attempt, now }).into_iter().find_map(
+            |effect| match effect {
+                Effect::Fire(path) => Some(path),
+                Effect::WakeAt(_) => None,
+            },
+        )
     }
 }
 
@@ -98,16 +120,13 @@ impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn arm_press_repeat(&mut self, path: &str, due: f64) -> Option<f64> {
         if self.press.path() != Some(path) { return None; }
-        self.press_repeat.step(Event::Arm { path, due }).into_iter().find_map(|e| match e {
-            Effect::WakeAt(due) => Some(due),
-            Effect::Fire(_) => None,
-        })
+        Some(self.press_repeat.arm(path, due))
     }
 
     /// The release or a cancel ends the repeat.
     #[inline]
     pub(in crate::runtime) fn end_press_repeat(&mut self) {
-        let _ = self.press_repeat.step(Event::End);
+        self.press_repeat.end();
     }
 
     #[inline]
@@ -117,11 +136,32 @@ impl capture::PointerState {
 
     /// Consumes and returns the path of any press repeat due by `now`.
     pub(super) fn take_due_press_repeat(&mut self, now: f64) -> Option<String> {
-        let attempt = self.press_repeat.attempt()?;
-        self.press_repeat.step(Event::Due { attempt, now }).into_iter().find_map(|e| match e {
-            Effect::Fire(path) => Some(path),
-            Effect::WakeAt(_) => None,
-        })
+        self.press_repeat.take_due(now)
+    }
+
+    /// Arms a hover repeat for `path` at `due`, while the pointer rests on it; returns the wake
+    /// time.
+    #[inline]
+    pub(in crate::runtime) fn arm_hover_repeat(&mut self, path: &str, due: f64) -> Option<f64> {
+        if self.hovered.as_deref() != Some(path) { return None; }
+        Some(self.hover_repeat.arm(path, due))
+    }
+
+    /// A hover that moved to another element ends the repeat: the pointer is no longer over the
+    /// one that asked.
+    #[inline]
+    pub(in crate::runtime) fn end_hover_repeat(&mut self) {
+        self.hover_repeat.end();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn hover_repeat_waiting(&self, now: f64) -> bool {
+        self.hover_repeat.waiting(now)
+    }
+
+    /// Consumes and returns the path of any hover repeat due by `now`.
+    pub(super) fn take_due_hover_repeat(&mut self, now: f64) -> Option<String> {
+        self.hover_repeat.take_due(now)
     }
 }
 
@@ -154,6 +194,26 @@ impl RuntimeCore {
         let [lx, ly] = self.to_local(i, x, y);
         let (dx, dy) = (x - at.0, y - at.1);
         self.frame.queue.push(Action::DragRepeat(path.to_owned(), Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), ..d }, button));
+    }
+
+    /// After `path`'s hover handler asked for a repeat `after` from now: due then, while the
+    /// pointer still rests on it.
+    pub(in crate::runtime) fn arm_hover_repeat(&mut self, path: &str, after: std::time::Duration) {
+        let due = self.clock + after.as_secs_f64();
+        if let Some(due) = self.pointer.arm_hover_repeat(path, due) {
+            self.schedule_wakes_from(due, [std::time::Duration::ZERO]);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn hover_repeat_waiting(&self) -> bool { self.pointer.hover_repeat_waiting(self.clock) }
+
+    /// Sends the repeat due by this frame to the element the pointer still rests on.
+    pub(in crate::runtime) fn fire_hover_repeat(&mut self) {
+        let Some(path) = self.pointer.take_due_hover_repeat(self.clock) else { return };
+        if self.pointer.hovered.as_deref() != Some(path.as_str()) { return; }
+        if self.live_index(&path).is_none() { return; }
+        self.frame.queue.push(Action::HoverRepeat(path));
     }
 }
 

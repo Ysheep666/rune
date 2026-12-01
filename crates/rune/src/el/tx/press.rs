@@ -120,6 +120,30 @@ impl Tx {
     /// [`Tx::drag_repeat_after`]; false for the hand's moves and outside drag handlers.
     pub fn drag_repeat(&self) -> bool { self.drag_repeat }
 
+    /// From an `on_hover` handler: while the pointer rests on this element, send the handler
+    /// `on_hover` again after `delay`, as AppKit scrolls a menu's overflow arrows while the
+    /// pointer stays on one. [`Tx::hover_repeat`] tells that call from the pointer's own hover.
+    /// Ask again from the repeat, with the repeat interval, to keep going; the pointer leaving
+    /// the element ends it.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use rune::el;
+    /// # let _ = el()
+    /// .on_hover_any(|tx| {
+    ///     if tx.hover_repeat() {
+    ///         tx.scroll_page("list", 1);
+    ///     }
+    ///     tx.hover_repeat_after(Duration::from_millis(if tx.hover_repeat() { 50 } else { 150 }));
+    /// })
+    /// # ;
+    /// ```
+    pub fn hover_repeat_after(&mut self, delay: Duration) { self.hover_repeat_after = Some(delay); }
+
+    /// Whether the hover handler is hearing the repeat it asked for with
+    /// [`Tx::hover_repeat_after`]; false for the pointer's own hover and outside hover handlers.
+    pub fn hover_repeat(&self) -> bool { self.hover_repeat }
+
     /// Cancel any active pointer capture, drag or hover once this handler finishes, delivering a
     /// cancelled [`Phase::Up`](crate::Phase::Up) ([`Drag::cancelled`](crate::Drag::cancelled))
     /// without re-entering the calling handler and clearing press, secondary, tint, autoscroll

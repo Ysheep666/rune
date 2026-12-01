@@ -47,6 +47,10 @@ pub struct Tx {
     pub(crate) drag_repeat: bool,
     /// `Tx::drag_repeat_after`.
     pub(crate) drag_repeat_after: Option<std::time::Duration>,
+    /// `Tx::hover_repeat`.
+    pub(crate) hover_repeat: bool,
+    /// `Tx::hover_repeat_after`.
+    pub(crate) hover_repeat_after: Option<std::time::Duration>,
     /// `Tx::input_time`.
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
